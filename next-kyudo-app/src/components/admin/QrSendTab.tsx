@@ -1,31 +1,39 @@
 /**
- * 【立順設定・選手個別QRコード送信管理コンポーネント】
- * 
- * 役割:
- * - 登録選手一覧をゼッケン番号順・立順で表示。
- * - 各選手へ個別に参加受付用QRコードと最新立順案内メールを送信。
- * - 送信前確認モーダルによる誤送信の抑止。
- * - 送信ステータス（未送信/送信済/失敗）および送信ログの可視化。
- * 
- * フールプルーフ設計:
- * - 404/通信エラー検知時にバックエンドの起動状態（ポート8000およびSwagger docs）を明示。
- * - メールアドレス未設定の選手は送信ボタンを非活性化。
- * - 送信処理中（sendingParticipantId）の二重送信防止。
- * 
- * フェイルセーフ設計:
- * - fetch タイムアウト（15秒）を設定し、通信不通時の無制限待機を防止。
- * - Firestore `entries/{id}` に `qrSentStatus`, `qrSentAt`, `qrSentError` を同期。
+- 【立順設定・選手個別QRコード送信管理コンポーネント】
+-
+- 役割:
+- - 登録選手一覧をゼッケン番号順・立順で表示。
+- - 各選手へ個別に参加受付用QRコードと最新立順案内メールを送信。
+- - 送信前確認モーダルによる誤送信の抑止。
+- - 送信ステータス（未送信/送信済/失敗）および送信ログの可視化。
+-
+- フールプルーフ設計:
+- - 404/400/通信エラー検知時にAPI Route（/api/email/send-qr-single）のエラー詳細を明示。
+- - メールアドレス未設定の選手は送信ボタンを非活性化。
+- - 送信処理中（sendingParticipantId）の二重送信防止。
+-
+- フェイルセーフ設計:
+- - fetch タイムアウト（15秒）を設定し、通信不通時の無制限待機を防止。
+- - 一体型QRカード画像（generateQrCardImage）の生成に失敗した場合でも、API Route側のQRフォールバック生成へ安全に縮退。
+- - Firestore `entries/{id}` に `qrSentStatus`, `qrSentAt`, `qrSentError` を同期。
  */
 
-"use client";
+'use client';
 
-import React, { useState, useMemo } from "react";
-import { doc, updateDoc, serverTimestamp } from "firebase/firestore";
-import { db, isFirebaseConfigured, isFirestoreAvailable } from "@/lib/firebase";
-import { Participant } from "@/types/participant";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import React, { useState, useMemo } from 'react';
+import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
+import { Participant } from '@/types/participant';
+import { generateQrCardImage } from '@/lib/qrCardGenerator';
+import { Button } from '@/components/ui/button';
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
 import {
   Mail,
   QrCode,
@@ -35,8 +43,8 @@ import {
   Loader2,
   Search,
   RotateCw,
-  AlertCircle
-} from "lucide-react";
+  AlertCircle,
+} from 'lucide-react';
 
 interface QrSendTabProps {
   participants: Participant[];
@@ -54,15 +62,19 @@ interface SingleSendApiResponse {
 }
 
 export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<"ALL" | "UNSENT" | "SENT" | "FAILED">("ALL");
-  const [sendingParticipantId, setSendingParticipantId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<
+    'ALL' | 'UNSENT' | 'SENT' | 'FAILED'
+  >('ALL');
+  const [sendingParticipantId, setSendingParticipantId] = useState<
+    string | null
+  >(null);
   const [confirmTarget, setConfirmTarget] = useState<Participant | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string>("");
-  const [successMessage, setSuccessMessage] = useState<string>("");
+  const [errorMessage, setErrorMessage] = useState<string>('');
+  const [successMessage, setSuccessMessage] = useState<string>('');
 
   const resolveEmail = (p: Participant): string => {
-    return p.representativeEmail ? p.representativeEmail.trim() : "";
+    return p.representativeEmail ? p.representativeEmail.trim() : '';
   };
 
   const filteredParticipants = useMemo(() => {
@@ -76,8 +88,8 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
 
       if (!matchesSearch) return false;
 
-      const currentStatus = p.qrSentStatus || "UNSENT";
-      if (statusFilter === "ALL") return true;
+      const currentStatus = p.qrSentStatus || 'UNSENT';
+      if (statusFilter === 'ALL') return true;
       return currentStatus === statusFilter;
     });
   }, [participants, searchQuery, statusFilter]);
@@ -89,38 +101,59 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
     const email = resolveEmail(target);
 
     if (!email) {
-      setErrorMessage("送信先メールアドレスが設定されていません。");
+      setErrorMessage('送信先メールアドレスが設定されていません。');
       setConfirmTarget(null);
       return;
     }
 
     setSendingParticipantId(target.id);
-    setErrorMessage("");
-    setSuccessMessage("");
+    setErrorMessage('');
+    setSuccessMessage('');
 
+    const tournamentTitle = '第5回めんたいこ杯争奪弓道大会';
     const a1 = target.standAssignments?.[1] || { standGroup: 1, standOrder: 1 };
     const a2 = target.standAssignments?.[2] || { standGroup: 1, standOrder: 1 };
+    const checkinPayload = `https://kyudo-tournament.app/checkin?pid=${target.id}&bib=${target.bibNumber}`;
 
     // フェイルセーフ: 15秒タイムアウトAbortController
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 15000);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/v1/email/send-qr-single", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+      // クライアント側で選手情報一体型QRカード画像を合成（失敗時はAPI側フォールバックへ縮退）
+      let qrCardBase64: string | null = null;
+      try {
+        const cardResult = await generateQrCardImage(target, {
+          tournamentTitle,
+          checkinPayload,
+        });
+        qrCardBase64 = cardResult.dataUrl;
+      } catch (cardErr: unknown) {
+        console.warn(
+          '【一体型QRカード生成警告】API側フォールバック生成を使用します:',
+          cardErr,
+        );
+      }
+
+      const response = await fetch('/api/email/send-qr-single', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          tournamentTitle: "第5回めんたいこ杯争奪弓道大会",
+          tournamentTitle,
           participantId: target.id,
           bibNumber: target.bibNumber,
           name: target.name,
+          nameKana: target.nameKana || '',
           email: email,
-          organization: target.organization || "無所属",
+          organization: target.organization || '無所属',
+          shosa: target.shosa || '肌脱ぎ',
+          rankTitle: target.rankTitle || '段位は三段以下',
           stand1Group: a1.standGroup,
           stand1Order: a1.standOrder,
           stand2Group: a2.standGroup,
           stand2Order: a2.standOrder,
-          checkinPayload: `https://kyudo-tournament.app/checkin?pid=${target.id}&bib=${target.bibNumber}`,
+          checkinPayload,
+          qrCardBase64,
         }),
         signal: controller.signal,
       });
@@ -130,10 +163,21 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
       if (!response.ok) {
         if (response.status === 404) {
           throw new Error(
-            "APIエラー (404 Not Found): バックエンドに /api/v1/email/send-qr-single が存在しません。FastAPIサーバーが最新コードで再起動されているか確認してください。"
+            'APIエラー (404 Not Found): /api/email/send-qr-single が存在しません。API Routeの配置およびデプロイ状態を確認してください。',
           );
         }
-        throw new Error(`API通信エラー: HTTP ${response.status} ${response.statusText}`);
+        let serverDetail = '';
+        try {
+          const errJson = (await response.json()) as { detail?: string };
+          if (errJson?.detail) {
+            serverDetail = ` - ${errJson.detail}`;
+          }
+        } catch {
+          // JSON以外のエラーレスポンスは無視
+        }
+        throw new Error(
+          `API通信エラー: HTTP ${response.status} ${response.statusText}${serverDetail}`,
+        );
       }
 
       const result: SingleSendApiResponse = await response.json();
@@ -141,20 +185,24 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
       if (isFirebaseConfigured && isFirestoreAvailable(db)) {
         const firestoreInstance = db;
         if (firestoreInstance) {
-          const participantRef = doc(firestoreInstance, "entries", target.id);
+          const participantRef = doc(firestoreInstance, 'entries', target.id);
           if (result.success) {
             await updateDoc(participantRef, {
-              qrSentStatus: "SENT",
+              qrSentStatus: 'SENT',
               qrSentAt: serverTimestamp(),
               qrSentError: null,
             });
-            setSuccessMessage(`No.${target.bibNumber} ${target.name} 選手宛にQRコードメールを送信しました。`);
+            setSuccessMessage(
+              `No.${target.bibNumber} ${target.name} 選手宛にQRコードメールを送信しました。`,
+            );
           } else {
             await updateDoc(participantRef, {
-              qrSentStatus: "FAILED",
+              qrSentStatus: 'FAILED',
               qrSentError: result.errorDetail || result.message,
             });
-            setErrorMessage(`送信失敗 (No.${target.bibNumber} ${target.name}): ${result.errorDetail || result.message}`);
+            setErrorMessage(
+              `送信失敗 (No.${target.bibNumber} ${target.name}): ${result.errorDetail || result.message}`,
+            );
           }
         }
       }
@@ -164,20 +212,23 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
       }
     } catch (err: unknown) {
       clearTimeout(timeoutId);
-      console.error("【個別QRメール送信例外】詳細ログ:", err);
+      console.error('【個別QRメール送信例外】詳細ログ:', err);
 
-      let detail = "メール送信中に通信例外が発生しました。";
+      let detail = 'メール送信中に通信例外が発生しました。';
       if (err instanceof Error) {
-        detail = err.name === "AbortError" ? "API接続がタイムアウトしました（15秒超過）。" : err.message;
+        detail =
+          err.name === 'AbortError'
+            ? 'API接続がタイムアウトしました（15秒超過）。'
+            : err.message;
       }
       setErrorMessage(detail);
 
       if (isFirebaseConfigured && isFirestoreAvailable(db)) {
         const firestoreInstance = db;
         if (firestoreInstance) {
-          const participantRef = doc(firestoreInstance, "entries", target.id);
+          const participantRef = doc(firestoreInstance, 'entries', target.id);
           await updateDoc(participantRef, {
-            qrSentStatus: "FAILED",
+            qrSentStatus: 'FAILED',
             qrSentError: detail,
           });
         }
@@ -200,7 +251,10 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                 選手個別QRコード送信管理
               </CardTitle>
             </div>
-            <Badge variant="outline" className="font-mono text-xs text-slate-700">
+            <Badge
+              variant="outline"
+              className="font-mono text-xs text-slate-700"
+            >
               対象選手: {participants.length} 名
             </Badge>
           </div>
@@ -224,10 +278,16 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
             </div>
 
             <div className="flex items-center gap-2">
-              <label className="text-xs font-bold text-slate-600">表示絞込:</label>
+              <label className="text-xs font-bold text-slate-600">
+                表示絞込:
+              </label>
               <select
                 value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value as "ALL" | "UNSENT" | "SENT" | "FAILED")}
+                onChange={(e) =>
+                  setStatusFilter(
+                    e.target.value as 'ALL' | 'UNSENT' | 'SENT' | 'FAILED',
+                  )
+                }
                 className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-white text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900"
               >
                 <option value="ALL">全選手を表示</option>
@@ -274,9 +334,15 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                 filteredParticipants.map((p) => {
                   const email = resolveEmail(p);
                   const hasEmail = Boolean(email);
-                  const a1 = p.standAssignments?.[1] || { standGroup: 1, standOrder: 1 };
-                  const a2 = p.standAssignments?.[2] || { standGroup: 1, standOrder: 1 };
-                  const qrStatus = p.qrSentStatus || "UNSENT";
+                  const a1 = p.standAssignments?.[1] || {
+                    standGroup: 1,
+                    standOrder: 1,
+                  };
+                  const a2 = p.standAssignments?.[2] || {
+                    standGroup: 1,
+                    standOrder: 1,
+                  };
+                  const qrStatus = p.qrSentStatus || 'UNSENT';
                   const isCurrentSending = sendingParticipantId === p.id;
                   const isAnySending = sendingParticipantId !== null;
 
@@ -284,7 +350,7 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                     <tr
                       key={p.id}
                       className={`hover:bg-slate-50/80 transition-colors ${
-                        !hasEmail ? "bg-slate-50/40 text-slate-400" : ""
+                        !hasEmail ? 'bg-slate-50/40 text-slate-400' : ''
                       }`}
                     >
                       <td className="p-3 text-center font-mono font-bold text-slate-900">
@@ -292,17 +358,27 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                       </td>
                       <td className="p-3">
                         <div className="font-bold text-slate-900">{p.name}</div>
-                        <div className="text-[10px] text-slate-500">{p.organization || "無所属"}</div>
+                        <div className="text-[10px] text-slate-500">
+                          {p.organization || '無所属'}
+                        </div>
                       </td>
                       <td className="p-3 font-mono">
-                        第{a1.standGroup}立 - <span className="font-bold text-slate-900">{a1.standOrder}番</span>
+                        第{a1.standGroup}立 -{' '}
+                        <span className="font-bold text-slate-900">
+                          {a1.standOrder}番
+                        </span>
                       </td>
                       <td className="p-3 font-mono">
-                        第{a2.standGroup}立 - <span className="font-bold text-slate-900">{a2.standOrder}番</span>
+                        第{a2.standGroup}立 -{' '}
+                        <span className="font-bold text-slate-900">
+                          {a2.standOrder}番
+                        </span>
                       </td>
                       <td className="p-3">
                         {hasEmail ? (
-                          <span className="font-mono text-slate-700">{email}</span>
+                          <span className="font-mono text-slate-700">
+                            {email}
+                          </span>
                         ) : (
                           <span className="text-red-500 font-medium text-[11px] flex items-center gap-1">
                             <AlertTriangle className="w-3 h-3" /> 未登録
@@ -310,16 +386,24 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                         )}
                       </td>
                       <td className="p-3 text-center">
-                        {qrStatus === "SENT" ? (
+                        {qrStatus === 'SENT' ? (
                           <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200 text-[10px] font-bold">
-                            <CheckCircle2 className="w-3 h-3 mr-1 text-emerald-600" /> 送信済
+                            <CheckCircle2 className="w-3 h-3 mr-1 text-emerald-600" />{' '}
+                            送信済
                           </Badge>
-                        ) : qrStatus === "FAILED" ? (
-                          <Badge className="bg-red-100 text-red-800 border-red-200 text-[10px] font-bold" title={p.qrSentError || ""}>
-                            <XCircle className="w-3 h-3 mr-1 text-red-600" /> 失敗
+                        ) : qrStatus === 'FAILED' ? (
+                          <Badge
+                            className="bg-red-100 text-red-800 border-red-200 text-[10px] font-bold"
+                            title={p.qrSentError || ''}
+                          >
+                            <XCircle className="w-3 h-3 mr-1 text-red-600" />{' '}
+                            失敗
                           </Badge>
                         ) : (
-                          <Badge variant="outline" className="text-slate-500 border-slate-200 text-[10px]">
+                          <Badge
+                            variant="outline"
+                            className="text-slate-500 border-slate-200 text-[10px]"
+                          >
                             未送信
                           </Badge>
                         )}
@@ -331,9 +415,9 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                           disabled={!hasEmail || isAnySending}
                           onClick={() => setConfirmTarget(p)}
                           className={`h-7 px-2.5 text-[11px] font-bold transition-all ${
-                            qrStatus === "SENT"
-                              ? "bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300"
-                              : "bg-slate-900 hover:bg-slate-800 text-white"
+                            qrStatus === 'SENT'
+                              ? 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white'
                           }`}
                         >
                           {isCurrentSending ? (
@@ -341,7 +425,7 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                               <Loader2 className="w-3 h-3 animate-spin mr-1" />
                               送信中
                             </>
-                          ) : qrStatus === "SENT" ? (
+                          ) : qrStatus === 'SENT' ? (
                             <>
                               <RotateCw className="w-3.5 h-3.5 mr-1 text-slate-600" />
                               再送信
@@ -359,7 +443,10 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                 })
               ) : (
                 <tr>
-                  <td colSpan={7} className="p-8 text-center text-xs text-slate-400">
+                  <td
+                    colSpan={7}
+                    className="p-8 text-center text-xs text-slate-400"
+                  >
                     該当する選手データが存在しません。
                   </td>
                 </tr>
@@ -379,7 +466,9 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
               </div>
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  {confirmTarget.qrSentStatus === "SENT" ? "受付QRコードの再送信確認" : "受付QRコードの送信確認"}
+                  {confirmTarget.qrSentStatus === 'SENT'
+                    ? '受付QRコードの再送信確認'
+                    : '受付QRコードの送信確認'}
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   以下の選手宛てに、受付用QRコードと最新立順情報を記載した案内メールを送信します。
@@ -396,22 +485,30 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
               </div>
               <div className="flex justify-between items-center text-slate-700 pb-1 border-b border-slate-200">
                 <span>所属団体:</span>
-                <span className="font-medium text-slate-800">{confirmTarget.organization || "無所属"}</span>
+                <span className="font-medium text-slate-800">
+                  {confirmTarget.organization || '無所属'}
+                </span>
               </div>
               <div className="flex justify-between items-center text-slate-700 pb-1 border-b border-slate-200">
                 <span>送信先アドレス:</span>
-                <span className="font-mono font-bold text-slate-900">{resolveEmail(confirmTarget)}</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {resolveEmail(confirmTarget)}
+                </span>
               </div>
               <div className="flex justify-between items-center text-slate-700">
                 <span>最新立順:</span>
                 <span className="font-mono text-[11px] text-slate-800">
-                  第1立: 第{confirmTarget.standAssignments?.[1]?.standGroup || 1}立-{confirmTarget.standAssignments?.[1]?.standOrder || 1}番 /
-                  第2立: 第{confirmTarget.standAssignments?.[2]?.standGroup || 1}立-{confirmTarget.standAssignments?.[2]?.standOrder || 1}番
+                  第1立: 第
+                  {confirmTarget.standAssignments?.[1]?.standGroup || 1}立-
+                  {confirmTarget.standAssignments?.[1]?.standOrder || 1}番 /
+                  第2立: 第
+                  {confirmTarget.standAssignments?.[2]?.standGroup || 1}立-
+                  {confirmTarget.standAssignments?.[2]?.standOrder || 1}番
                 </span>
               </div>
             </div>
 
-            {confirmTarget.qrSentStatus === "SENT" && (
+            {confirmTarget.qrSentStatus === 'SENT' && (
               <div className="flex items-start gap-2 p-2.5 bg-amber-50 border border-amber-200 rounded-md text-[11px] text-amber-900 font-medium">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 mt-0.5" />
                 <span>
@@ -444,7 +541,7 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                     送信中...
                   </>
                 ) : (
-                  "メール送信を実行"
+                  'メール送信を実行'
                 )}
               </Button>
             </div>

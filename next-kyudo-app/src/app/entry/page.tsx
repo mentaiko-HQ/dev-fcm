@@ -1,27 +1,27 @@
 /**
- * 【参加者エントリーページ】
- * /entry パスに対応するページコンポーネント。
- * エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
- * 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
- * Firestoreへの一括バッチ登録後、FastAPIバックエンド経由で確認メールを送信する。
+- 【参加者エントリーページ】
+- /entry パスに対応するページコンポーネント。
+- エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
+- 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
+- Firestoreへの一括バッチ登録後、Next.js API Route（/api/email/send-confirmation）経由でResend確認メールを送信する。
  *
- * レイアウト構成:
- * 1. 参加申し込み代表者情報
- * 2. 運営に伝えたいこと（備考欄）
- * 3. 参加選手情報（動的追加・削除・個別配慮事項）
- * 4. 参加費合計および送金手順案内
+- レイアウト構成:
+- 1. 参加申し込み代表者情報
+- 2. 運営に伝えたいこと（備考欄）
+- 3. 参加選手情報（動的追加・削除・個別配慮事項）
+- 4. 参加費合計および送金手順案内
  *
- * フールプルーフ設計:
- * - 必須項目（代表者氏名、メールアドレス、電話番号、選手氏名、ふりがな）の事前バリデーション。
- * - エントリー時点の組番号・立順（standAssignments）はすべて明示的に null で初期化し、
- *   仮計算による誤った立順の確定を防止。
- * - 新規選手登録時に isHayaHit: false および isSokuchu: false を初期値として設定し、整合性を保証。
- * - 多重クリックによる二重登録防止（isSubmittingによるボタン非活性化）。
+- フールプルーフ設計:
+- - 必須項目（代表者氏名、メールアドレス、電話番号、選手氏名、ふりがな）の事前バリデーション。
+- - エントリー時点の組番号・立順（standAssignments）はすべて明示的に null で初期化し、
+-   仮計算による誤った立順の確定を防止。
+- - 新規選手登録時に isHayaHit: false および isSokuchu: false を初期値として設定し、整合性を保証。
+- - 多重クリックによる二重登録防止（isSubmittingによるボタン非活性化）。
  *
- * フェイルセーフ設計:
- * - AbortController を用いた5秒タイムアウト制御。FastAPIサーバーが停止・応答不能でもブラウザがフリーズしない。
- * - メール送信に失敗した場合でも、Firestoreへのエントリー保存は確定させ、
- *   画面上でPayPay送金案内を表示してフローを継続。
+- フェイルセーフ設計:
+- - AbortController を用いた15秒タイムアウト制御。メールAPIが応答不能でもブラウザがフリーズしない。
+- - メール送信に失敗した場合でも、Firestoreへのエントリー保存は確定させ、
+-   画面上でPayPay送金案内を表示してフローを継続。
  */
 
 'use client';
@@ -55,7 +55,7 @@ import {
 } from 'lucide-react';
 
 const ENTRY_FEE_PER_PERSON = 1500;
-const API_TIMEOUT_MS = 5000;
+const API_TIMEOUT_MS = 15000;
 
 function sanitizeRankTitle(val: unknown): RankTitleType {
   if (
@@ -164,7 +164,7 @@ export default function EntryFormPage() {
   };
 
   /**
-   * 【データ登録・メール送信処理】
+- 【データ登録・メール送信処理】
    */
   const handleSubmitEntry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -287,27 +287,24 @@ export default function EntryFormPage() {
         });
       }
 
-      // 2. FastAPIバックエンド経由でResendメール送信呼び出し
+      // 2. Next.js API Route経由でResendメール送信呼び出し
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
 
       try {
-        const response = await fetch(
-          'http://127.0.0.1:8000/api/v1/email/send-confirmation',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              to_email: formData.representativeEmail.trim(),
-              representative_name: formData.representativeName.trim(),
-              player_names: formData.players.map((p: EntryPlayerItem) =>
-                p.name.trim(),
-              ),
-              total_fee: formData.players.length * ENTRY_FEE_PER_PERSON,
-            }),
-          },
-        );
+        const response = await fetch('/api/email/send-confirmation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            to_email: formData.representativeEmail.trim(),
+            representative_name: formData.representativeName.trim(),
+            player_names: formData.players.map((p: EntryPlayerItem) =>
+              p.name.trim(),
+            ),
+            total_fee: formData.players.length * ENTRY_FEE_PER_PERSON,
+          }),
+        });
 
         clearTimeout(timeoutId);
 

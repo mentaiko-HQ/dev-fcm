@@ -1,22 +1,23 @@
 /**
- * 【エントリー照会・入金承認・立順編成・QRコード配信専用コンソール】
- * /admin/check パスに対応するページコンポーネント。
+- 【エントリー照会・入金承認・立順編成・QRコード配信専用コンソール】
+- /admin/check パスに対応するページコンポーネント。
  *
- * 役割:
- * 1. エントリー詳細の照会（ゼッケン番号、選手氏名、所属、所作、段位、サポート希望、担当者情報）。
- * 2. 参加費納付（isPaid）の承認・取り消しと Firestore への即時反映（楽観的UI更新）。
- * 3. 午前（第1立）および午後（第2・3立）の立順（立番号・射位）インライン編集。
- * 4. 【選手数無制限・立番号自動算出対応】: 登録選手数に基づき必要立数を自動計算。
- * 5. 【立順設定・保存・送信の連動】: 立順が揃って保存されて初めてメール送信を許可。
- * 6. 立順重複およびゼッケン重複のリアルタイム検知・保存ブロック。
- * 7. メール送信ボタンによる一体型QRカード添付メールの配信（個別送信・一括送信）。
- * 8. サマリー統計カードのリアルタイム集計表示。
+- 役割:
+- 1. エントリー詳細の照会（ゼッケン番号、選手氏名、所属、所作、段位、サポート希望、担当者情報）。
+- 2. 参加費納付（isPaid）の承認・取り消しと Firestore への即時反映（楽観的UI更新）。
+- 3. 午前（第1立）および午後（第2・3立）の立順（立番号・射位）インライン編集。
+- 4. 【選手数無制限・立番号自動算出対応】: 登録選手数に基づき必要立数を自動計算。
+- 5. 【立順設定・保存・送信の連動】: 立順が揃って保存されて初めてメール送信を許可。
+- 6. 立順重複およびゼッケン重複のリアルタイム検知・保存ブロック。
+- 7. メール送信ボタンによる一体型QRカード添付メールの配信（個別送信・一括送信）。
+- 8. サマリー統計カードのリアルタイム集計表示。
  *
- * フールプルーフ設計:
- * - 【修正】APIエンドポイントを環境変数 NEXT_PUBLIC_API_BASE_URL から動的に取得。ハードコードによる本番環境での通信エラーを防止。
+- フールプルーフ設計:
+- - Next.js API Route（/api/email/send-qr-single）へ同一オリジン通信を行い、本番環境での接続エラーおよびCORSエラーを防止。
  *
- * フェイルセーフ設計:
- * - メールAPIリクエストに 15秒 のタイムアウトを設定し、UI膠着を回避。
+- フェイルセーフ設計:
+- - メールAPIリクエストに 15秒 のタイムアウトを設定し、UI膠着を回避。
+- - 一括送信時に 600ms のインターバルを挟み、Resend API のレート制限超過を防止。
  */
 
 'use client';
@@ -75,10 +76,11 @@ import {
 } from 'lucide-react';
 
 const API_TIMEOUT_MS = 15000;
+const BATCH_SEND_INTERVAL_MS = 600;
 
-// 【フールプルーフ】APIのベースURLを環境変数から取得。未設定時はローカルをフォールバック。
-const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL || 'http://127.0.0.1:8000';
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function getNowTimestamp(): number {
   return Date.now();
@@ -648,32 +650,28 @@ export default function AdminCheckManagementPage() {
         checkinPayload: qrPayload,
       });
 
-      // 【修正】API_BASE_URL を利用する
-      const response = await fetch(
-        `${API_BASE_URL}/api/v1/email/send-qr-single`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            tournamentTitle: '第5回めんたいこ杯争奪弓道大会',
-            participantId: participant.id,
-            bibNumber: participant.bibNumber,
-            name: participant.name,
-            nameKana: participant.nameKana || '',
-            email: targetEmail,
-            organization: participant.organization || '無所属',
-            shosa: participant.shosa || '肌脱ぎ',
-            rankTitle: participant.rankTitle || '段位は三段以下',
-            stand1Group: m.standGroup,
-            stand1Order: m.standOrder,
-            stand2Group: a.standGroup,
-            stand2Order: a.standOrder,
-            checkinPayload: qrPayload,
-            qrCardBase64: cardResult.dataUrl,
-          }),
-        },
-      );
+      const response = await fetch('/api/email/send-qr-single', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          tournamentTitle: '第5回めんたいこ杯争奪弓道大会',
+          participantId: participant.id,
+          bibNumber: participant.bibNumber,
+          name: participant.name,
+          nameKana: participant.nameKana || '',
+          email: targetEmail,
+          organization: participant.organization || '無所属',
+          shosa: participant.shosa || '肌脱ぎ',
+          rankTitle: participant.rankTitle || '段位は三段以下',
+          stand1Group: m.standGroup,
+          stand1Order: m.standOrder,
+          stand2Group: a.standGroup,
+          stand2Order: a.standOrder,
+          checkinPayload: qrPayload,
+          qrCardBase64: cardResult.dataUrl,
+        }),
+      });
 
       clearTimeout(timeoutId);
 
@@ -739,7 +737,8 @@ export default function AdminCheckManagementPage() {
     let successCount = 0;
     let failCount = 0;
 
-    for (const participant of pendingQrParticipants) {
+    for (let i = 0; i < pendingQrParticipants.length; i++) {
+      const participant = pendingQrParticipants[i];
       const m = participant.standAssignments[1];
       const a = participant.standAssignments[2];
       if (
@@ -780,8 +779,7 @@ export default function AdminCheckManagementPage() {
           checkinPayload: qrPayload,
         });
 
-        // 【修正】API_BASE_URL を利用する
-        const res = await fetch(`${API_BASE_URL}/api/v1/email/send-qr-single`, {
+        const res = await fetch('/api/email/send-qr-single', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -830,6 +828,10 @@ export default function AdminCheckManagementPage() {
           err,
         );
         failCount += 1;
+      }
+
+      if (i < pendingQrParticipants.length - 1) {
+        await delay(BATCH_SEND_INTERVAL_MS);
       }
     }
 
