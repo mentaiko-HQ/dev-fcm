@@ -7,6 +7,10 @@
  * - G列（所作）2種、H列（称号・段位）3種の全選択肢パターン（計6行）を網羅したサンプルデータの出力。
  *
  * フールプルーフ設計（操作ミス・不正入力の入口遮断）:
+ * - ドキュメントIDは `player_${idx + 1}` の固定連番を廃止し、記号なし・小文字英数字の一意IDを発行。
+ *   既存エントリー（/entry 登録分・過去インポート分）の上書き消失を物理的に防止。
+ * - 既存エントリーが存在する場合は追記確認ダイアログを表示し、意図しない重複インポートを抑止。
+ * - CSV内のゼッケン番号が既存データまたは同一CSV内で重複している場合、既存最大値 + 1 へ自動再採番。
  * - サンプルCSVにおいて、G列「所作（肌脱ぎ/襷掛け）」とH列「称号・段位（段位は三段以下/段位は四段以上/称号を取得している）」の
  *   全選択肢組み合わせ（2×3=6行）を提示し、表記揺れによるインポートエラーを未然に防止。
  * - sanitizeShosaType, sanitizeRankTitleType, sanitizeStaffDutyShift による厳格な入力値バリデーション。
@@ -15,6 +19,7 @@
  * - 処理実行中の二重送信防止（isProcessing によるボタン非活性化とスピナー表示）。
  *
  * フェイルセーフ設計（障害発生時の安全縮退）:
+ * - Firestore 1バッチ上限（500件）を考慮し、400件単位で安全にチャンク分割コミット。
  * - Firestore書き込み前にオブジェクト内の `undefined` を走査し、空文字へ自動フォールバックする
  *   サニタイズ処理（sanitizeForFirestore）を実行。`Unsupported field value: undefined` 例外を根絶。
  * - ネットワーク切断やFirestore障害時にUIクラッシュを防ぐ try-catch-finally 制御およびエラーメッセージの可視化。
@@ -24,7 +29,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { collection, doc, writeBatch } from 'firebase/firestore';
+import { collection, doc, getDocs, writeBatch } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
 import { Participant } from '@/types/participant';
 import {
@@ -44,6 +49,42 @@ import {
 
 interface CSVImportScheduleWizardProps {
   onImportComplete?: () => void;
+}
+
+const FIRESTORE_BATCH_CHUNK_SIZE = 400;
+
+/**
+ * 記号なし・小文字英数字のみの一意なエントリードキュメントIDを生成する。
+ * US配列スキャナーでの記号化け防止と、Firestore上の既存ドキュメント上書き防止を両立。
+ */
+function generateUniqueEntryId(
+  timestampMs: number,
+  index: number,
+  existingIds: Set<string>,
+): string {
+  const idxPart = String(index).padStart(3, '0');
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let randNum: number;
+    if (
+      typeof crypto !== 'undefined' &&
+      typeof crypto.getRandomValues === 'function'
+    ) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      randNum = buf[0] % 10000;
+    } else {
+      randNum = Math.floor(Math.random() * 10000);
+    }
+    const randPart = String(randNum).padStart(4, '0');
+    const candidate = `p${timestampMs}${idxPart}${randPart}`;
+    if (!existingIds.has(candidate)) {
+      existingIds.add(candidate);
+      return candidate;
+    }
+  }
+  const fallback = `p${timestampMs}${idxPart}${Math.floor(Math.random() * 1000000)}`;
+  existingIds.add(fallback);
+  return fallback;
 }
 
 export function CSVImportScheduleWizard({
@@ -244,15 +285,18 @@ export function CSVImportScheduleWizard({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
+    const inputEl = e.target;
+    const files = inputEl.files;
     if (!files || files.length === 0) return;
 
     // 【フールプルーフ】Firestore利用可否の事前検証
     if (!isFirebaseConfigured || !isFirestoreAvailable(db)) {
       setErrorMessage('Firestoreデータベースが利用可能な状態ではありません。');
+      inputEl.value = '';
       return;
     }
 
@@ -277,8 +321,9 @@ export function CSVImportScheduleWizard({
           throw new Error('CSVに有効なデータ行が存在しません。');
         }
 
-        // ヘッダー行の解析
+        // ヘッダー行の解析（先頭UTF-8 BOMを除去）
         const headers = lines[0]
+          .replace(/^\uFEFF/, '')
           .split(',')
           .map((h) => h.trim().replace(/^"|"$/g, ''));
         const parsedParticipants: Partial<Participant>[] = [];
@@ -303,6 +348,9 @@ export function CSVImportScheduleWizard({
             rawStandOrder >= 1 && rawStandOrder <= 5 ? rawStandOrder : 1
           ) as 1 | 2 | 3 | 4 | 5;
 
+          const rawBibStr = rowData['ゼッケン番号']?.replace(/[^0-9]/g, '') || '';
+          const parsedBib = rawBibStr ? Number(rawBibStr) : NaN;
+
           // 第1立・第2立の立グループ・立順設定
           const safeAssignments: Record<
             StandRoundIndex,
@@ -315,7 +363,10 @@ export function CSVImportScheduleWizard({
 
           // 【フールプルーフ】型ガードによる安全な値の構築
           parsedParticipants.push({
-            bibNumber: Number(rowData['ゼッケン番号'] || i),
+            bibNumber:
+              Number.isFinite(parsedBib) && parsedBib > 0
+                ? Math.floor(parsedBib)
+                : 0,
             standAssignments: safeAssignments,
             name: rowData['選手氏名'] || `選手${i}`,
             nameKana: rowData['ふりがな'] || '',
@@ -325,6 +376,7 @@ export function CSVImportScheduleWizard({
             representativeName: rowData['申込代表者名'] || '',
             representativePhone: rowData['代表者電話番号'] || '',
             representativeEmail: rowData['代表者メールアドレス'] || '',
+            representativeOrganization: '',
             staffRole:
               (rowData['役員役割'] as Participant['staffRole']) || '無し',
             staffDutyShift: sanitizeStaffDutyShift(
@@ -334,7 +386,9 @@ export function CSVImportScheduleWizard({
             needsSupport: rowData['サポート希望'] === '要サポート',
             notes: rowData['備考'] || '',
             isPaid: false,
+            paidAt: null,
             checkInStatus: 'UNCHECKED',
+            checkInAt: null,
             progressStatus: 'WAITING',
             qualificationStatus: 'ACTIVE',
             totalHits: 0,
@@ -345,28 +399,118 @@ export function CSVImportScheduleWizard({
             isHayaHit: false,
             isSokuchu: false,
             isPerfect: false,
+            enkinRank: null,
+            finalRank: null,
+            qrSentStatus: 'UNSENT',
+            qrSentAt: null,
+            qrSentError: null,
             updatedAt: Date.now(),
           });
         }
 
-        setStatusMessage(
-          `${parsedParticipants.length}件のデータをFirestoreへバッチ登録中...`,
+        if (parsedParticipants.length === 0) {
+          throw new Error('インポート可能なデータ行が見つかりませんでした。');
+        }
+
+        // 既存エントリーを読み込み、ID集合とゼッケン番号の使用状況を取得
+        setStatusMessage('既存エントリーとの重複・上書きチェックを実行中...');
+        const existingSnap = await getDocs(
+          collection(firestoreInstance, 'entries'),
         );
 
-        const batch = writeBatch(firestoreInstance);
+        const existingIds = new Set<string>();
+        const usedBibNumbers = new Set<number>();
+        let maxBibNumber = 0;
 
-        parsedParticipants.forEach((p, idx) => {
-          const docId = `player_${idx + 1}`;
-          const docRef = doc(firestoreInstance, 'entries', docId);
-
-          // 【フェイルセーフ】書き込みデータから `undefined` を完全に排除して登録
-          const safeData = sanitizeForFirestore(p as Record<string, unknown>);
-          batch.set(docRef, safeData);
+        existingSnap.forEach((docSnap) => {
+          existingIds.add(docSnap.id);
+          const rawBib = docSnap.data()?.bibNumber;
+          const numericBib =
+            typeof rawBib === 'number' ? rawBib : Number(rawBib);
+          if (Number.isFinite(numericBib) && numericBib > 0) {
+            const safeBib = Math.floor(numericBib);
+            usedBibNumbers.add(safeBib);
+            if (safeBib > maxBibNumber) {
+              maxBibNumber = safeBib;
+            }
+          }
         });
 
-        await batch.commit();
+        // 既存データが存在する場合は追記インポートであることを確認
+        if (existingSnap.size > 0) {
+          const proceed = window.confirm(
+            `既に ${existingSnap.size} 件のエントリーが登録されています。\n` +
+              `既存データは上書きせず保持したまま、CSVの ${parsedParticipants.length} 件を新規データとして追記登録します。\n` +
+              `（ゼッケン番号が既存と重複する行は自動で空き番号へ振り直されます）\n\n` +
+              `このままインポートを実行しますか？`,
+          );
+          if (!proceed) {
+            setStatusMessage('CSVインポートをキャンセルしました。');
+            return;
+          }
+        }
+
         setStatusMessage(
-          `【成功】${parsedParticipants.length}件の参加者データのインポートが完了しました。`,
+          `${parsedParticipants.length}件のデータをFirestoreへ追記登録中...`,
+        );
+
+        const now = Date.now();
+        let renumberedCount = 0;
+
+        // ゼッケン番号の衝突解決と一意ID付与
+        const preparedRecords = parsedParticipants.map((p, idx) => {
+          let assignedBib = p.bibNumber ?? 0;
+          if (assignedBib <= 0 || usedBibNumbers.has(assignedBib)) {
+            maxBibNumber += 1;
+            assignedBib = maxBibNumber;
+            renumberedCount += 1;
+          } else if (assignedBib > maxBibNumber) {
+            maxBibNumber = assignedBib;
+          }
+          usedBibNumbers.add(assignedBib);
+
+          const docId = generateUniqueEntryId(now, idx, existingIds);
+          const recordWithId: Record<string, unknown> = {
+            ...p,
+            id: docId,
+            bibNumber: assignedBib,
+            agreedAt: now,
+            updatedAt: now,
+          };
+
+          return {
+            docId,
+            safeData: sanitizeForFirestore(recordWithId),
+          };
+        });
+
+        // Firestore 1バッチ500件上限を回避するためチャンク分割コミット
+        for (
+          let start = 0;
+          start < preparedRecords.length;
+          start += FIRESTORE_BATCH_CHUNK_SIZE
+        ) {
+          const chunk = preparedRecords.slice(
+            start,
+            start + FIRESTORE_BATCH_CHUNK_SIZE,
+          );
+          const batch = writeBatch(firestoreInstance);
+
+          chunk.forEach(({ docId, safeData }) => {
+            const docRef = doc(firestoreInstance, 'entries', docId);
+            batch.set(docRef, safeData);
+          });
+
+          await batch.commit();
+        }
+
+        const renumberNote =
+          renumberedCount > 0
+            ? `（ゼッケン番号重複・未指定の ${renumberedCount} 件は既存最大番号以降へ自動採番しました）`
+            : '';
+
+        setStatusMessage(
+          `【成功】既存データを保持したまま ${parsedParticipants.length} 件の参加者データを新規追記しました。${renumberNote}`,
         );
 
         if (onImportComplete) {
@@ -381,7 +525,14 @@ export function CSVImportScheduleWizard({
         );
       } finally {
         setIsProcessing(false);
+        inputEl.value = '';
       }
+    };
+
+    reader.onerror = () => {
+      setErrorMessage('CSVファイルの読み込みに失敗しました。');
+      setIsProcessing(false);
+      inputEl.value = '';
     };
 
     reader.readAsText(file, 'UTF-8');
@@ -410,7 +561,7 @@ export function CSVImportScheduleWizard({
 
       <div className="space-y-3">
         <p className="text-xs text-slate-600 leading-relaxed">
-          大会参加者一覧および立順情報が記載されたCSVファイルをアップロードしてください。Firestoreデータベースに一括登録されます。
+          大会参加者一覧および立順情報が記載されたCSVファイルをアップロードしてください。既存のエントリーデータは上書きせず保持したまま、新規データとして一括追記されます。
         </p>
 
         <div className="flex items-center gap-3">
