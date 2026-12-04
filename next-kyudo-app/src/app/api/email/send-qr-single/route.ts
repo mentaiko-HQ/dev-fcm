@@ -6,8 +6,14 @@
  * - 管理画面（/admin/check および QrSendTab）からの要求を受け、
  *   一体型QRカード画像を CID (Content-ID) インライン添付して Resend 経由でメール送信。
  *
+ * 競技構造仕様との整合:
+ * - stand1Group / stand2Group には「立番号（5名単位）」が渡されるため、
+ *   calculateGroupFromStand() で「組番号（2立＝10名単位）」を算出し、
+ *   添付QRカード画像（qrCardGenerator.ts）と完全一致する「第○組 / 第○立 - 射位」表記で本文を出力。
+ * - ステージ呼称を「第1ステージ (午前・一手)」「第2・3ステージ (午後)」に統一。
+ *
  * フールプルーフ設計:
- * - 立ち順（午前・午後の組番号・射位）が未設定（null/undefined）の送信要求を 400 エラーで遮断。
+ * - 立ち順（第1ステージ・第2/3ステージの立番号および射位）が未設定（null/undefined/範囲外）の送信要求を 400 エラーで遮断。
  * - メールアドレスおよび必須フィールドの検証。
  * - HTMLエスケープ処理により入力値による崩れを防止。
  * - Resend Node.js SDK の contentId 指定により HTML 内の cid:qrcard_image と完全バインド。
@@ -21,6 +27,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import QRCode from 'qrcode';
+import { calculateGroupFromStand } from '@/types';
 
 export const runtime = 'nodejs';
 
@@ -84,7 +91,7 @@ function parseNullableNumber(val: unknown): number | null {
     return null;
   }
   const num = typeof val === 'number' ? val : Number(val);
-  return Number.isFinite(num) ? num : null;
+  return Number.isFinite(num) ? Math.floor(num) : null;
 }
 
 function getStandOrderLabel(order: number | null): string {
@@ -99,6 +106,19 @@ function getStandOrderLabel(order: number | null): string {
     5: '落 (5番)',
   };
   return mapping[order] ?? `${order}番`;
+}
+
+/**
+ * 立番号（standNumber）と射位（standOrder）から、
+ * QRカード画像と完全一致する「第○組 / 第○立 - 射位」文字列を生成する。
+ */
+function formatStageAssignmentText(
+  standNumber: number,
+  standOrder: number,
+): string {
+  const groupNumber = calculateGroupFromStand(standNumber);
+  const orderLabel = getStandOrderLabel(standOrder);
+  return `第 ${groupNumber} 組 / 第 ${standNumber} 立 - ${orderLabel}`;
 }
 
 async function resolveQrImageBuffer(
@@ -161,9 +181,9 @@ export async function POST(
     typeof body.organization === 'string' && body.organization.trim()
       ? body.organization.trim()
       : '無所属';
-  const stand1Group = parseNullableNumber(body.stand1Group);
+  const stand1Number = parseNullableNumber(body.stand1Group);
   const stand1Order = parseNullableNumber(body.stand1Order);
-  const stand2Group = parseNullableNumber(body.stand2Group);
+  const stand2Number = parseNullableNumber(body.stand2Group);
   const stand2Order = parseNullableNumber(body.stand2Order);
   const checkinPayload =
     typeof body.checkinPayload === 'string' ? body.checkinPayload.trim() : '';
@@ -187,15 +207,21 @@ export async function POST(
   }
 
   if (
-    stand1Group === null ||
+    stand1Number === null ||
+    stand1Number < 1 ||
     stand1Order === null ||
-    stand2Group === null ||
-    stand2Order === null
+    stand1Order < 1 ||
+    stand1Order > 5 ||
+    stand2Number === null ||
+    stand2Number < 1 ||
+    stand2Order === null ||
+    stand2Order < 1 ||
+    stand2Order > 5
   ) {
     return NextResponse.json(
       {
         detail:
-          '立ち順（午前・午後の組および射位）が未設定です。立ち順確定後に送信してください。',
+          '立ち順（第1ステージ・第2/3ステージの立番号および射位）が未設定または不正です。立ち順確定後に送信してください。',
       },
       { status: 400 },
     );
@@ -254,11 +280,20 @@ export async function POST(
   const cidKey = 'qrcard_image';
   const filename = `qrcard_bib_${bibNumber}_${name}.png`;
 
+  const stage1DisplayText = formatStageAssignmentText(
+    stand1Number,
+    stand1Order,
+  );
+  const stage2DisplayText = formatStageAssignmentText(
+    stand2Number,
+    stand2Order,
+  );
+
   const safeTitle = escapeHtml(tournamentTitle);
   const safeName = escapeHtml(name);
   const safeOrg = escapeHtml(organization);
-  const stand1OrderLabel = escapeHtml(getStandOrderLabel(stand1Order));
-  const stand2OrderLabel = escapeHtml(getStandOrderLabel(stand2Order));
+  const safeStage1Text = escapeHtml(stage1DisplayText);
+  const safeStage2Text = escapeHtml(stage2DisplayText);
 
   const htmlContent = `
     <!DOCTYPE html>
@@ -274,8 +309,8 @@ export async function POST(
         .content { padding: 24px; line-height: 1.6; font-size: 14px; }
         .details { background: #f1f5f9; border-radius: 12px; padding: 16px; margin: 16px 0; font-size: 13px; }
         .details table { width: 100%; border-collapse: collapse; }
-        .details td { padding: 6px 0; }
-        .details td:first-child { color: #64748b; font-weight: bold; width: 120px; }
+        .details td { padding: 6px 0; vertical-align: top; }
+        .details td:first-child { color: #64748b; font-weight: bold; width: 175px; }
         .card-preview { text-align: center; margin: 24px 0; }
         .card-img { max-width: 320px; width: 100%; height: auto; border-radius: 12px; border: 1px solid #cbd5e1; box-shadow: 0 4px 12px rgba(0,0,0,0.1); display: inline-block; }
         .footer { border-top: 1px solid #e2e8f0; padding: 16px 24px; font-size: 11px; color: #64748b; text-align: center; }
@@ -296,8 +331,8 @@ export async function POST(
               <tr><td>選手氏名</td><td><strong>${safeName} 様</strong></td></tr>
               <tr><td>ゼッケン番号</td><td><strong>No. ${bibNumber}</strong></td></tr>
               <tr><td>所属団体</td><td>${safeOrg}</td></tr>
-              <tr><td>午前の部 (第1立)</td><td><strong>第 ${stand1Group} 組 - ${stand1OrderLabel}</strong></td></tr>
-              <tr><td>午後の部 (第2・3立)</td><td><strong>第 ${stand2Group} 組 - ${stand2OrderLabel}</strong></td></tr>
+              <tr><td>第1ステージ (午前・一手)</td><td><strong>${safeStage1Text}</strong></td></tr>
+              <tr><td>第2・3ステージ (午後)</td><td><strong>${safeStage2Text}</strong></td></tr>
             </table>
           </div>
 
@@ -308,16 +343,35 @@ export async function POST(
 
           <p style="font-size: 12px; color: #334155; line-height: 1.6;">
             ※大会当日は弓道場入場受付にて、スマートフォン画面で上記QRコードカードをご提示いただくか、画像を印刷してご持参ください。<br>
-            ※取り違え防止のため、画像内に選手氏名および立順が表示されています。
+            ※取り違え防止のため、画像内に選手氏名および組・立・射位が表示されています。
           </p>
         </div>
         <div class="footer">
-          <p>第5回めんたいこ杯争奪弓道大会 大会運営事務局</p>
+          <p>${safeTitle} 大会運営事務局</p>
         </div>
       </div>
     </body>
     </html>
   `;
+
+  const textContent = [
+    `${tournamentTitle} 参加受付用 QRコード発行のお知らせ`,
+    '',
+    `${name} 様`,
+    '',
+    '参加費の受領および立ち順の編成が完了いたしました。',
+    '当日の参加受付に使用する選手情報一体型QRコードカードを発行いたしましたので送付いたします。',
+    '',
+    `■ 選手氏名: ${name} 様`,
+    `■ ゼッケン番号: No. ${bibNumber}`,
+    `■ 所属団体: ${organization}`,
+    `■ 第1ステージ (午前・一手): ${stage1DisplayText}`,
+    `■ 第2・3ステージ (午後): ${stage2DisplayText}`,
+    '',
+    '※大会当日は弓道場入場受付にて、添付のQRコードカードをスマートフォン画面でご提示いただくか、印刷してご持参ください。',
+    '',
+    `${tournamentTitle} 大会運営事務局`,
+  ].join('\n');
 
   try {
     const resend = new Resend(apiKey);
@@ -326,6 +380,7 @@ export async function POST(
       to: [email],
       subject: `【受付QRコード】${tournamentTitle}（No.${bibNumber} ${name} 様）`,
       html: htmlContent,
+      text: textContent,
       attachments: [
         {
           filename,
