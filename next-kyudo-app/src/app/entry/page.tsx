@@ -1,27 +1,30 @@
 /**
-- 【参加者エントリーページ】
-- /entry パスに対応するページコンポーネント。
-- エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
-- 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
-- Firestoreへの一括バッチ登録後、Next.js API Route（/api/email/send-confirmation）経由でResend確認メールを送信する。
+ * 【参加者エントリーページ】
+ * /entry パスに対応するページコンポーネント。
+ * エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
+ * 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
+ * Firestoreへの一括バッチ登録後、Next.js API Route（/api/email/send-confirmation）経由でResend確認メールを送信する。
  *
-- レイアウト構成:
-- 1. 参加申し込み代表者情報
-- 2. 運営に伝えたいこと（備考欄）
-- 3. 参加選手情報（動的追加・削除・個別配慮事項）
-- 4. 参加費合計および送金手順案内
+ * レイアウト構成:
+ * 1. 参加申し込み代表者情報
+ * 2. 運営に伝えたいこと（備考欄）
+ * 3. 参加選手情報（動的追加・削除・個別配慮事項）
+ * 4. 参加費合計および送金手順案内
  *
-- フールプルーフ設計:
-- - 必須項目（代表者氏名、メールアドレス、電話番号、選手氏名、ふりがな）の事前バリデーション。
-- - エントリー時点の組番号・立順（standAssignments）はすべて明示的に null で初期化し、
--   仮計算による誤った立順の確定を防止。
-- - 新規選手登録時に isHayaHit: false および isSokuchu: false を初期値として設定し、整合性を保証。
-- - 多重クリックによる二重登録防止（isSubmittingによるボタン非活性化）。
+ * フールプルーフ設計:
+ * - 必須項目（代表者氏名、メールアドレス、電話番号、選手氏名、ふりがな）の事前バリデーション。
+ * - ドキュメントIDは記号なし・小文字英数字のみの一意ID（p + タイムスタンプ + 連番 + 乱数）を発行し、
+ *   途中削除や同時送信による既存エントリーの上書き消失およびQRスキャナー記号化けを防止。
+ * - ゼッケン番号は entriesSnap.size ではなく既存データの最大 bibNumber + 1 から採番し、欠番発生時の番号衝突を回避。
+ * - エントリー時点の組番号・立順（standAssignments）はすべて明示的に null で初期化し、
+ *   仮計算による誤った立順の確定を防止。
+ * - 新規選手登録時に isHayaHit: false および isSokuchu: false を初期値として設定し、整合性を保証。
+ * - 多重クリックによる二重登録防止（isSubmittingによるボタン非活性化）。
  *
-- フェイルセーフ設計:
-- - AbortController を用いた15秒タイムアウト制御。メールAPIが応答不能でもブラウザがフリーズしない。
-- - メール送信に失敗した場合でも、Firestoreへのエントリー保存は確定させ、
--   画面上でPayPay送金案内を表示してフローを継続。
+ * フェイルセーフ設計:
+ * - AbortController を用いた15秒タイムアウト制御。メールAPIが応答不能でもブラウザがフリーズしない。
+ * - メール送信に失敗した場合でも、Firestoreへのエントリー保存は確定させ、
+ *   画面上でPayPay送金案内を表示してフローを継続。
  */
 
 'use client';
@@ -66,6 +69,40 @@ function sanitizeRankTitle(val: unknown): RankTitleType {
     return val;
   }
   return '段位は三段以下';
+}
+
+/**
+ * 記号なし・小文字英数字のみの一意なエントリードキュメントIDを生成する。
+ * US配列スキャナーでの記号化け防止と、Firestore上の既存ドキュメント上書き防止を両立。
+ */
+function generateUniqueEntryId(
+  timestampMs: number,
+  index: number,
+  existingIds: Set<string>,
+): string {
+  const idxPart = String(index).padStart(2, '0');
+  for (let attempt = 0; attempt < 10; attempt++) {
+    let randNum: number;
+    if (
+      typeof crypto !== 'undefined' &&
+      typeof crypto.getRandomValues === 'function'
+    ) {
+      const buf = new Uint32Array(1);
+      crypto.getRandomValues(buf);
+      randNum = buf[0] % 10000;
+    } else {
+      randNum = Math.floor(Math.random() * 10000);
+    }
+    const randPart = String(randNum).padStart(4, '0');
+    const candidate = `p${timestampMs}${idxPart}${randPart}`;
+    if (!existingIds.has(candidate)) {
+      existingIds.add(candidate);
+      return candidate;
+    }
+  }
+  const fallback = `p${timestampMs}${idxPart}${Math.floor(Math.random() * 1000000)}`;
+  existingIds.add(fallback);
+  return fallback;
 }
 
 export default function EntryFormPage() {
@@ -164,7 +201,7 @@ export default function EntryFormPage() {
   };
 
   /**
-- 【データ登録・メール送信処理】
+   * 【データ登録・メール送信処理】
    */
   const handleSubmitEntry = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -209,16 +246,28 @@ export default function EntryFormPage() {
         const entriesSnap = await getDocs(
           collection(firestoreInstance, 'entries'),
         );
-        let currentCount = entriesSnap.size;
 
+        let maxBibNumber = 0;
+        const existingIds = new Set<string>();
+        entriesSnap.forEach((docSnap) => {
+          existingIds.add(docSnap.id);
+          const rawBib = docSnap.data()?.bibNumber;
+          const numericBib =
+            typeof rawBib === 'number' ? rawBib : Number(rawBib);
+          if (Number.isFinite(numericBib) && numericBib > maxBibNumber) {
+            maxBibNumber = Math.floor(numericBib);
+          }
+        });
+
+        let nextBibNumber = maxBibNumber;
         const batch = writeBatch(firestoreInstance);
         const now = Date.now();
 
-        formData.players.forEach((player: EntryPlayerItem) => {
-          currentCount += 1;
-          const bibNumber = currentCount;
+        formData.players.forEach((player: EntryPlayerItem, idx: number) => {
+          nextBibNumber += 1;
+          const bibNumber = nextBibNumber;
 
-          const newEntryId = `player_${bibNumber}`;
+          const newEntryId = generateUniqueEntryId(now, idx, existingIds);
           const entryDocRef = doc(firestoreInstance, 'entries', newEntryId);
 
           // エントリー時点では第1立・第2立・第3立すべて未割当（null）として登録
