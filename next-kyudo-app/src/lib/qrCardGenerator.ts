@@ -2,23 +2,33 @@
  * 【選手情報一体型 QRカード画像自動合成モジュール】
  *
  * 役割:
- * - HTML Canvas API を使用し、クライアントサイドのメモリ上で「大会名」「ゼッケン番号」「選手氏名」「所属」「午前・午後の立ち順」と「受付用QRコード」を一体化した高解像度カード画像（PNG）を動的に合成・生成。
+ * - HTML Canvas API を使用し、クライアントサイドのメモリ上で「大会名」「ゼッケン番号」「選手氏名」「所属」「第1〜第3ステージの組・立・射位」と「受付用QRコード」を一体化した高解像度カード画像（PNG）を動的に合成・生成。
  * - LINEトーク画面や端末の写真一覧で一覧表示した際、誰のQRコードであるかを一目で識別可能にし、選手間での取り違え事故を防止。
+ *
+ * 競技構造仕様との整合:
+ * - standAssignments[r].standGroup には「立番号（5名単位）」が格納されるため、
+ *   calculateGroupFromStand() で「組番号（2立＝10名単位）」を算出し、「第○組 / 第○立」として印字。
+ * - ステージ呼称を「第1ステージ (午前・一手)」「第2・3ステージ (午後)」に統一。
  *
  * フールプルーフ設計（操作ミス・不正入力の入口遮断）:
  * - 必須項目（participant.name, bibNumber）が欠落している場合の例外ガード。
- * - 立ち順（standGroup, standOrder）が null（未設定）の場合は「立順未確定」の安全なフォールバック文字列を描画。
- * - 長い選手名や団体名に対する文字数溢れ（省略記号 ... 付与）とフォントサイズ自動調整によるレイアウト破綻防止。
+ * - standAssignments / standGroup / standOrder が null または undefined の場合でも
+ *   「第 undefined 組」とならないよう厳格に型判定し、「立順未確定」へ安全にフォールバック。
+ * - 長い選手名・団体名・タイトルに対し、文字数省略と Canvas fillText の maxWidth 指定によりレイアウト破綻・枠はみ出しを防止。
  *
  * フェイルセーフ設計（障害時の安全縮退）:
  * - サーバー通信やディスクI/Oを行わず、ブラウザのインメモリCanvas処理で完結。
  * - QRコード誤り訂正レベルを「M (15%)」に設定し、LINE送信時の画像自動圧縮後も読み取り精度を確保。
  * - CommonJS/ESM 両対応の型安全なインポート構文を採用し、TS2307モジュール未解決エラーを解消。
- * - Blob生成失敗時は DataURL への多重フォールバックを提供。
+ * - Blob生成失敗時は例外を明示通知し、上位のフォールバック処理へ安全に引き継ぎ。
  */
 
 import * as QRCode from 'qrcode';
-import { Participant } from '@/types';
+import {
+  Participant,
+  StandAssignment,
+  calculateGroupFromStand,
+} from '@/types';
 
 export interface GenerateQrCardOptions {
   tournamentTitle: string;
@@ -31,8 +41,10 @@ export interface QrCardGenerationResult {
   file: File;
 }
 
-function getStandOrderText(order: number | null): string {
-  if (order === null) return '未確定';
+function getStandOrderText(order: number | null | undefined): string {
+  if (typeof order !== 'number' || !Number.isFinite(order) || order <= 0) {
+    return '射位未確定';
+  }
   const labels: Record<number, string> = {
     1: '大前 (1番)',
     2: '二的 (2番)',
@@ -40,7 +52,29 @@ function getStandOrderText(order: number | null): string {
     4: '落前 (4番)',
     5: '落 (5番)',
   };
-  return labels[order] || `${order}番`;
+  return labels[Math.floor(order)] || `${Math.floor(order)}番`;
+}
+
+/**
+ * StandAssignment から「第○組 / 第○立 - 射位」表記を安全に生成するヘルパー。
+ * undefined / null / 0以下の不正値をすべてガードする。
+ */
+function formatStandAssignmentText(
+  assignment: StandAssignment | null | undefined,
+): string {
+  const rawStand = assignment?.standGroup;
+  const hasValidStand =
+    typeof rawStand === 'number' && Number.isFinite(rawStand) && rawStand > 0;
+
+  if (!hasValidStand) {
+    return '立順未確定';
+  }
+
+  const standNumber = Math.floor(rawStand);
+  const groupNumber = calculateGroupFromStand(standNumber);
+  const orderText = getStandOrderText(assignment?.standOrder);
+
+  return `第 ${groupNumber} 組 / 第 ${standNumber} 立 - ${orderText}`;
 }
 
 /**
@@ -79,6 +113,7 @@ export async function generateQrCardImage(
   const cardW = canvasWidth - cardMargin * 2;
   const cardH = canvasHeight - cardMargin * 2;
   const cardRadius = 28;
+  const innerMaxTextWidth = cardW - 64;
 
   ctx.save();
   ctx.beginPath();
@@ -104,7 +139,7 @@ export async function generateQrCardImage(
   const rawTitle = options.tournamentTitle || '第5回めんたいこ杯争奪弓道大会';
   const safeTitle =
     rawTitle.length > 26 ? rawTitle.substring(0, 25) + '…' : rawTitle;
-  ctx.fillText(safeTitle, canvasWidth / 2, cardY + 60);
+  ctx.fillText(safeTitle, canvasWidth / 2, cardY + 60, innerMaxTextWidth);
 
   // サブヘッダーラベル
   ctx.fillStyle = '#F59E0B';
@@ -113,12 +148,18 @@ export async function generateQrCardImage(
     '正式エントリー受付・当日入場QRコード',
     canvasWidth / 2,
     cardY + 105,
+    innerMaxTextWidth,
   );
 
   // ヘッダー下部のステータスライン
   ctx.fillStyle = '#94A3B8';
   ctx.font = '14px monospace';
-  ctx.fillText(`ENTRY ID: ${participant.id}`, canvasWidth / 2, cardY + 145);
+  ctx.fillText(
+    `ENTRY ID: ${participant.id || 'UNKNOWN'}`,
+    canvasWidth / 2,
+    cardY + 145,
+    innerMaxTextWidth,
+  );
 
   // 4. ゼッケン番号ブロック
   const bibY = cardY + headerHeight + 50;
@@ -135,10 +176,16 @@ export async function generateQrCardImage(
   ctx.textAlign = 'left';
   ctx.fillText('ゼッケン番号', cardX + 64, bibY + 40);
 
+  const safeBibNumber =
+    typeof participant.bibNumber === 'number' &&
+    Number.isFinite(participant.bibNumber)
+      ? participant.bibNumber
+      : 0;
+
   ctx.fillStyle = '#0F172A';
   ctx.font = '900 44px monospace';
   ctx.textAlign = 'right';
-  ctx.fillText(`No. ${participant.bibNumber}`, cardX + cardW - 64, bibY + 42);
+  ctx.fillText(`No. ${safeBibNumber}`, cardX + cardW - 64, bibY + 42, 320);
 
   // 5. 選手属性ブロック（氏名・所属・所作・段位）
   const shooterInfoY = bibY + 115;
@@ -151,21 +198,33 @@ export async function generateQrCardImage(
     participant.name.length > 14
       ? participant.name.substring(0, 13) + '…'
       : participant.name;
-  ctx.fillText(`${safeName} 選手`, canvasWidth / 2, shooterInfoY + 20);
+  ctx.fillText(
+    `${safeName} 選手`,
+    canvasWidth / 2,
+    shooterInfoY + 20,
+    innerMaxTextWidth,
+  );
 
   // ふりがな
   if (participant.nameKana) {
     ctx.fillStyle = '#64748B';
     ctx.font = "500 20px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
-    ctx.fillText(participant.nameKana, canvasWidth / 2, shooterInfoY - 24);
+    ctx.fillText(
+      participant.nameKana,
+      canvasWidth / 2,
+      shooterInfoY - 24,
+      innerMaxTextWidth,
+    );
   }
 
-  // 所属・所作・段位
+  // 所属・所作・段位（長文所属名でも枠内へ自動収縮）
   ctx.fillStyle = '#334155';
   ctx.font = "bold 20px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
   const orgText = participant.organization || '無所属';
-  const specText = `${orgText}  |  ${participant.shosa}  |  ${participant.rankTitle}`;
-  ctx.fillText(specText, canvasWidth / 2, shooterInfoY + 70);
+  const shosaText = participant.shosa || '肌脱ぎ';
+  const rankText = participant.rankTitle || '段位は三段以下';
+  const specText = `${orgText}  |  ${shosaText}  |  ${rankText}`;
+  ctx.fillText(specText, canvasWidth / 2, shooterInfoY + 70, innerMaxTextWidth);
 
   // 6. QRコード描画領域
   const qrBoxY = shooterInfoY + 110;
@@ -227,11 +286,13 @@ export async function generateQrCardImage(
     ctx.fillText('QRコード生成エラー', canvasWidth / 2, qrBoxY + qrBoxSize / 2);
   }
 
-  // 7. 立ち順・射位表示ブロック
+  // 7. ステージ別 組・立・射位表示ブロック
   const standTableY = qrBoxY + qrBoxSize + 25;
   const standTableW = cardW - 80;
   const standTableX = cardX + 40;
   const standTableH = 135;
+  const labelMaxWidth = 240;
+  const valueMaxWidth = standTableW - labelMaxWidth - 56;
 
   ctx.fillStyle = '#F1F5F9';
   ctx.beginPath();
@@ -241,24 +302,28 @@ export async function generateQrCardImage(
   ctx.strokeStyle = '#CBD5E1';
   ctx.stroke();
 
-  // 午前の部
-  const mAssign = participant.standAssignments[1];
-  const mGroupText =
-    mAssign?.standGroup !== null ? `第 ${mAssign.standGroup} 組` : '立順未設定';
-  const mOrderText = getStandOrderText(mAssign?.standOrder ?? null);
+  // 第1ステージ（午前・一手）
+  const stage1Assign = participant.standAssignments?.[1];
+  const stage1Text = formatStandAssignmentText(stage1Assign);
 
   ctx.fillStyle = '#D97706';
   ctx.font = "bold 16px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
   ctx.textAlign = 'left';
-  ctx.fillText('午前の部 (第1立):', standTableX + 24, standTableY + 40);
+  ctx.fillText(
+    '第1ステージ (午前・一手):',
+    standTableX + 24,
+    standTableY + 40,
+    labelMaxWidth,
+  );
 
   ctx.fillStyle = '#0F172A';
   ctx.font = "bold 18px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
   ctx.textAlign = 'right';
   ctx.fillText(
-    `${mGroupText}  -  ${mOrderText}`,
+    stage1Text,
     standTableX + standTableW - 24,
     standTableY + 40,
+    valueMaxWidth,
   );
 
   // 仕切り線
@@ -269,24 +334,31 @@ export async function generateQrCardImage(
   ctx.lineTo(standTableX + standTableW - 20, standTableY + 68);
   ctx.stroke();
 
-  // 午後の部
-  const aAssign = participant.standAssignments[2];
-  const aGroupText =
-    aAssign?.standGroup !== null ? `第 ${aAssign.standGroup} 組` : '立順未設定';
-  const aOrderText = getStandOrderText(aAssign?.standOrder ?? null);
+  // 第2・3ステージ（午後：一手・四矢共通）
+  const stage2Assign =
+    participant.standAssignments?.[2]?.standGroup != null
+      ? participant.standAssignments[2]
+      : participant.standAssignments?.[3];
+  const stage2Text = formatStandAssignmentText(stage2Assign);
 
   ctx.fillStyle = '#475569';
   ctx.font = "bold 16px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
   ctx.textAlign = 'left';
-  ctx.fillText('午後の部 (第2・3立):', standTableX + 24, standTableY + 100);
+  ctx.fillText(
+    '第2・3ステージ (午後):',
+    standTableX + 24,
+    standTableY + 100,
+    labelMaxWidth,
+  );
 
   ctx.fillStyle = '#0F172A';
   ctx.font = "bold 18px 'Helvetica Neue', 'Noto Sans JP', sans-serif";
   ctx.textAlign = 'right';
   ctx.fillText(
-    `${aGroupText}  -  ${aOrderText}`,
+    stage2Text,
     standTableX + standTableW - 24,
     standTableY + 100,
+    valueMaxWidth,
   );
 
   // 8. フッター案内テキスト
@@ -297,6 +369,7 @@ export async function generateQrCardImage(
     '※大会当日は本QRコードを受付端末にかざして入場チェックインを行ってください。',
     canvasWidth / 2,
     cardY + cardH - 36,
+    cardW - 48,
   );
 
   ctx.restore();
@@ -314,7 +387,7 @@ export async function generateQrCardImage(
     }, 'image/png');
   });
 
-  const fileName = `qrcard_bib_${participant.bibNumber}_${participant.name}.png`;
+  const fileName = `qrcard_bib_${safeBibNumber}_${participant.name}.png`;
   const file = new File([blob], fileName, { type: 'image/png' });
 
   return { blob, dataUrl, file };
