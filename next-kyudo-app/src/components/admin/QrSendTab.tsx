@@ -1,29 +1,38 @@
 /**
-- 【立順設定・選手個別QRコード送信管理コンポーネント】
--
-- 役割:
-- - 登録選手一覧をゼッケン番号順・立順で表示。
-- - 各選手へ個別に参加受付用QRコードと最新立順案内メールを送信。
-- - 送信前確認モーダルによる誤送信の抑止。
-- - 送信ステータス（未送信/送信済/失敗）および送信ログの可視化。
--
-- フールプルーフ設計:
-- - 404/400/通信エラー検知時にAPI Route（/api/email/send-qr-single）のエラー詳細を明示。
-- - メールアドレス未設定の選手は送信ボタンを非活性化。
-- - 送信処理中（sendingParticipantId）の二重送信防止。
--
-- フェイルセーフ設計:
-- - fetch タイムアウト（15秒）を設定し、通信不通時の無制限待機を防止。
-- - 一体型QRカード画像（generateQrCardImage）の生成に失敗した場合でも、API Route側のQRフォールバック生成へ安全に縮退。
-- - Firestore `entries/{id}` に `qrSentStatus`, `qrSentAt`, `qrSentError` を同期。
+ * 【立順設定・選手個別QRコード送信管理コンポーネント】
+ *
+ * 役割:
+ * - 登録選手一覧をゼッケン番号順・立順で表示。
+ * - 各選手へ個別に参加受付用QRコードと最新立順案内メールを送信。
+ * - 送信前確認モーダルによる誤送信の抑止。
+ * - 送信ステータス（未送信/送信済/失敗）および送信ログの可視化。
+ *
+ * 競技構造・ペイロード仕様との整合:
+ * - checkinPayload は admin/check/page.tsx および QrCardModal.tsx と完全同一の JSON 形式
+ *   （id, bib, name, org, s1g, s1o, s2g, s2o）で生成し、qrDecoder.ts の4重救済照合を最大化。
+ * - standAssignments[r].standGroup（立番号）から calculateGroupFromStand() で組番号を算出し、
+ *   「第○組 / 第○立 - ○番」表記で統一表示。
+ *
+ * フールプルーフ設計:
+ * - 立順未設定（null / undefined）を強制的に「第1立-1番」へ変換する誤フォールバックを排除し、
+ *   未確定時は安全に「未設定」と表示。
+ * - 404/400/通信エラー検知時にAPI Route（/api/email/send-qr-single）のエラー詳細を明示。
+ * - メールアドレス未設定の選手は送信ボタンを非活性化。
+ * - 送信処理中（sendingParticipantId）の二重送信防止。
+ *
+ * フェイルセーフ設計:
+ * - fetch タイムアウト（15秒）を設定し、通信不通時の無制限待機を防止。
+ * - 一体型QRカード画像（generateQrCardImage）の生成に失敗した場合でも、API Route側のQRフォールバック生成へ安全に縮退。
+ * - Firestore `entries/{id}` に `qrSentStatus`, `qrSentAt` (UNIXミリ秒), `qrSentError` を同期。
  */
 
 'use client';
 
 import React, { useState, useMemo } from 'react';
-import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, updateDoc } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
 import { Participant } from '@/types/participant';
+import { StandAssignment, calculateGroupFromStand } from '@/types';
 import { generateQrCardImage } from '@/lib/qrCardGenerator';
 import { Button } from '@/components/ui/button';
 import {
@@ -59,6 +68,46 @@ interface SingleSendApiResponse {
   success: boolean;
   message: string;
   errorDetail?: string | null;
+}
+
+const UNASSIGNED_STAND: StandAssignment = {
+  standGroup: null,
+  standOrder: null,
+};
+
+function resolveStage1Assignment(p: Participant): StandAssignment {
+  const raw = p.standAssignments?.[1];
+  return {
+    standGroup:
+      typeof raw?.standGroup === 'number' && raw.standGroup > 0
+        ? Math.floor(raw.standGroup)
+        : null,
+    standOrder: raw?.standOrder ?? null,
+  };
+}
+
+function resolveAfternoonAssignment(p: Participant): StandAssignment {
+  const raw2 = p.standAssignments?.[2];
+  const raw3 = p.standAssignments?.[3];
+  const raw =
+    typeof raw2?.standGroup === 'number' && raw2.standGroup > 0 ? raw2 : raw3;
+  return {
+    standGroup:
+      typeof raw?.standGroup === 'number' && raw.standGroup > 0
+        ? Math.floor(raw.standGroup)
+        : null,
+    standOrder: raw?.standOrder ?? null,
+  };
+}
+
+function formatStandLabel(assignment: StandAssignment): string {
+  if (assignment.standGroup === null) {
+    return '未設定';
+  }
+  const groupNum = calculateGroupFromStand(assignment.standGroup);
+  const orderText =
+    assignment.standOrder !== null ? `${assignment.standOrder}番` : '未定';
+  return `第${groupNum}組 / 第${assignment.standGroup}立 - ${orderText}`;
 }
 
 export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
@@ -111,9 +160,20 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
     setSuccessMessage('');
 
     const tournamentTitle = '第5回めんたいこ杯争奪弓道大会';
-    const a1 = target.standAssignments?.[1] || { standGroup: 1, standOrder: 1 };
-    const a2 = target.standAssignments?.[2] || { standGroup: 1, standOrder: 1 };
-    const checkinPayload = `https://kyudo-tournament.app/checkin?pid=${target.id}&bib=${target.bibNumber}`;
+    const a1 = resolveStage1Assignment(target);
+    const a2 = resolveAfternoonAssignment(target);
+
+    // admin/check/page.tsx・QrCardModal.tsx と完全同一の JSON ペイロード形式
+    const checkinPayload = JSON.stringify({
+      id: target.id,
+      bib: target.bibNumber,
+      name: target.name,
+      org: target.organization || '無所属',
+      s1g: a1.standGroup,
+      s1o: a1.standOrder,
+      s2g: a2.standGroup,
+      s2o: a2.standOrder,
+    });
 
     // フェイルセーフ: 15秒タイムアウトAbortController
     const controller = new AbortController();
@@ -189,7 +249,7 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
           if (result.success) {
             await updateDoc(participantRef, {
               qrSentStatus: 'SENT',
-              qrSentAt: serverTimestamp(),
+              qrSentAt: Date.now(),
               qrSentError: null,
             });
             setSuccessMessage(
@@ -238,6 +298,13 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
       setConfirmTarget(null);
     }
   };
+
+  const confirmStage1 = confirmTarget
+    ? resolveStage1Assignment(confirmTarget)
+    : UNASSIGNED_STAND;
+  const confirmStage2 = confirmTarget
+    ? resolveAfternoonAssignment(confirmTarget)
+    : UNASSIGNED_STAND;
 
   return (
     <div className="space-y-4">
@@ -322,8 +389,8 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
               <tr>
                 <th className="p-3 w-16 text-center font-mono">ゼッケン</th>
                 <th className="p-3">選手氏名 / 所属</th>
-                <th className="p-3">第1立 (午前一手)</th>
-                <th className="p-3">第2立 (午後一手)</th>
+                <th className="p-3">第1ステージ (午前一手)</th>
+                <th className="p-3">第2・3ステージ (午後)</th>
                 <th className="p-3">送信先メールアドレス</th>
                 <th className="p-3 text-center">送信状態</th>
                 <th className="p-3 text-right">個別送信操作</th>
@@ -334,14 +401,8 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                 filteredParticipants.map((p) => {
                   const email = resolveEmail(p);
                   const hasEmail = Boolean(email);
-                  const a1 = p.standAssignments?.[1] || {
-                    standGroup: 1,
-                    standOrder: 1,
-                  };
-                  const a2 = p.standAssignments?.[2] || {
-                    standGroup: 1,
-                    standOrder: 1,
-                  };
+                  const a1 = resolveStage1Assignment(p);
+                  const a2 = resolveAfternoonAssignment(p);
                   const qrStatus = p.qrSentStatus || 'UNSENT';
                   const isCurrentSending = sendingParticipantId === p.id;
                   const isAnySending = sendingParticipantId !== null;
@@ -363,16 +424,34 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                         </div>
                       </td>
                       <td className="p-3 font-mono">
-                        第{a1.standGroup}立 -{' '}
-                        <span className="font-bold text-slate-900">
-                          {a1.standOrder}番
-                        </span>
+                        {a1.standGroup !== null ? (
+                          <span>
+                            第{calculateGroupFromStand(a1.standGroup)}組 / 第
+                            {a1.standGroup}立 -{' '}
+                            <span className="font-bold text-slate-900">
+                              {a1.standOrder !== null
+                                ? `${a1.standOrder}番`
+                                : '未定'}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">未設定</span>
+                        )}
                       </td>
                       <td className="p-3 font-mono">
-                        第{a2.standGroup}立 -{' '}
-                        <span className="font-bold text-slate-900">
-                          {a2.standOrder}番
-                        </span>
+                        {a2.standGroup !== null ? (
+                          <span>
+                            第{calculateGroupFromStand(a2.standGroup)}組 / 第
+                            {a2.standGroup}立 -{' '}
+                            <span className="font-bold text-slate-900">
+                              {a2.standOrder !== null
+                                ? `${a2.standOrder}番`
+                                : '未定'}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">未設定</span>
+                        )}
                       </td>
                       <td className="p-3">
                         {hasEmail ? (
@@ -495,16 +574,12 @@ export function QrSendTab({ participants, onRefresh }: QrSendTabProps) {
                   {resolveEmail(confirmTarget)}
                 </span>
               </div>
-              <div className="flex justify-between items-center text-slate-700">
+              <div className="flex flex-col gap-1 text-slate-700">
                 <span>最新立順:</span>
-                <span className="font-mono text-[11px] text-slate-800">
-                  第1立: 第
-                  {confirmTarget.standAssignments?.[1]?.standGroup || 1}立-
-                  {confirmTarget.standAssignments?.[1]?.standOrder || 1}番 /
-                  第2立: 第
-                  {confirmTarget.standAssignments?.[2]?.standGroup || 1}立-
-                  {confirmTarget.standAssignments?.[2]?.standOrder || 1}番
-                </span>
+                <div className="font-mono text-[11px] text-slate-800 bg-white border border-slate-200 rounded px-2.5 py-1.5 space-y-0.5">
+                  <div>第1ステージ (午前): {formatStandLabel(confirmStage1)}</div>
+                  <div>第2・3ステージ (午後): {formatStandLabel(confirmStage2)}</div>
+                </div>
               </div>
             </div>
 
