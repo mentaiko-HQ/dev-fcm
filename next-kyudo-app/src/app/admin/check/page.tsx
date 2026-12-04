@@ -1,28 +1,29 @@
 /**
-- 【エントリー照会・入金承認・立順編成・QRコード配信専用コンソール】
-- /admin/check パスに対応するページコンポーネント。
+ * 【エントリー照会・入金承認・立順編成・QRコード配信専用コンソール】
+ * /admin/check パスに対応するページコンポーネント。
  *
-- 役割:
-- 1. エントリー詳細の照会（ゼッケン番号、選手氏名、所属、所作、段位、サポート希望、担当者情報）。
-- 2. 参加費納付（isPaid）の承認・取り消しと Firestore への即時反映（楽観的UI更新）。
-- 3. 午前（第1立）および午後（第2・3立）の立順（立番号・射位）インライン編集。
-- 4. 【選手数無制限・立番号自動算出対応】: 登録選手数に基づき必要立数を自動計算。
-- 5. 【立順設定・保存・送信の連動】: 立順が揃って保存されて初めてメール送信を許可。
-- 6. 立順重複およびゼッケン重複のリアルタイム検知・保存ブロック。
-- 7. メール送信ボタンによる一体型QRカード添付メールの配信（個別送信・一括送信）。
-- 8. サマリー統計カードのリアルタイム集計表示。
+ * 役割:
+ * 1. エントリー詳細の照会（ゼッケン番号、選手氏名、所属、所作、段位、サポート希望、担当者情報）。
+ * 2. 参加費納付（isPaid）の承認・取り消しと Firestore への即時反映（楽観的UI更新）。
+ * 3. 第1ステージ（午前・一手）および第2・3ステージ（午後）の立順（立番号・射位）インライン編集と組番号の自動併記。
+ * 4. 【選手数無制限・立番号自動算出対応】: 登録選手数に基づき必要立数・必要組数を自動計算。
+ * 5. 【立順設定・保存・送信の連動】: 立順が揃って保存されて初めてメール送信を許可。
+ * 6. 立順重複およびゼッケン重複のリアルタイム検知・保存ブロック。
+ * 7. メール送信ボタンによる一体型QRカード添付メールの配信（個別送信・一括送信）。
+ * 8. サマリー統計カードのリアルタイム集計表示。
  *
-- フールプルーフ設計:
-- - Next.js API Route（/api/email/send-qr-single）へ同一オリジン通信を行い、本番環境での接続エラーおよびCORSエラーを防止。
+ * フールプルーフ設計:
+ * - Next.js API Route（/api/email/send-qr-single）へ同一オリジン通信を行い、本番環境での接続エラーおよびCORSエラーを防止。
+ * - 立番号から calculateGroupFromStand() で組番号をリアルタイム算出し、本部進行コンソール・サイネージ・QRカードとの照合ミスを防止。
  *
-- フェイルセーフ設計:
-- - メールAPIリクエストに 15秒 のタイムアウトを設定し、UI膠着を回避。
-- - 一括送信時に 600ms のインターバルを挟み、Resend API のレート制限超過を防止。
+ * フェイルセーフ設計:
+ * - メールAPIリクエストに 15秒 のタイムアウトを設定し、UI膠着を回避。
+ * - 一括送信時に 600ms のインターバルを挟み、Resend API のレート制限超過を防止。
  */
 
 'use client';
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   collection,
@@ -43,6 +44,7 @@ import {
   sanitizeStandGroup,
   StandAssignment,
   calculateTotalStands,
+  calculateGroupFromStand,
 } from '@/types';
 import { generateQrCardImage } from '@/lib/qrCardGenerator';
 import { Button } from '@/components/ui/button';
@@ -271,6 +273,11 @@ export default function AdminCheckManagementPage() {
     return Math.max(calculatedTotalStands, maxStand);
   }, [calculatedTotalStands, participants]);
 
+  const totalGroups = useMemo(
+    () => calculateGroupFromStand(totalStands),
+    [totalStands],
+  );
+
   const duplicateBibNumbers = useMemo(() => {
     const counts = new Map<number, number>();
     participants.forEach((p) => {
@@ -324,7 +331,8 @@ export default function AdminCheckManagementPage() {
       if (ids.length > 1) {
         ids.forEach((id) => mDupIds.add(id));
         const [g, o] = key.split('_');
-        mLabels.push(`第${g}立-${o}番 (${ids.length}名)`);
+        const groupNum = calculateGroupFromStand(Number(g));
+        mLabels.push(`第${groupNum}組/第${g}立-${o}番 (${ids.length}名)`);
       }
     });
 
@@ -334,7 +342,8 @@ export default function AdminCheckManagementPage() {
       if (ids.length > 1) {
         ids.forEach((id) => aDupIds.add(id));
         const [g, o] = key.split('_');
-        aLabels.push(`第${g}立-${o}番 (${ids.length}名)`);
+        const groupNum = calculateGroupFromStand(Number(g));
+        aLabels.push(`第${groupNum}組/第${g}立-${o}番 (${ids.length}名)`);
       }
     });
 
@@ -867,7 +876,7 @@ export default function AdminCheckManagementPage() {
           </h1>
           <p className="text-xs text-slate-500 font-medium">
             登録選手（現在: <strong>{participants.length}名</strong>
-            ）から必要立数（全 <strong>{totalStands}立</strong>
+            ）から必要立数（全 <strong>{totalGroups}組 / {totalStands}立</strong>
             ）を動的に自動計算しています。午前・午後の立ち順を選択すると「保存」が有効化され、保存完了後に「メール送信」がアクティブになります。
           </p>
         </div>
@@ -914,7 +923,7 @@ export default function AdminCheckManagementPage() {
           <div className="text-2xl font-black text-slate-900 font-mono">
             {stats.total}{' '}
             <span className="text-xs font-normal text-slate-400">
-              名 (全 {totalStands} 立)
+              名 (全 {totalGroups} 組 / {totalStands} 立)
             </span>
           </div>
         </div>
@@ -1089,7 +1098,7 @@ export default function AdminCheckManagementPage() {
                 参加費納付承認
               </TableHead>
               <TableHead className="font-bold text-slate-900">
-                立順設定 (午前 / 午後連動 - 全{totalStands}立対応)
+                立順設定 (午前 / 午後連動 - 全{totalGroups}組 / {totalStands}立対応)
               </TableHead>
               <TableHead className="font-bold text-slate-900 text-center w-28">
                 立順保存
@@ -1253,7 +1262,7 @@ export default function AdminCheckManagementPage() {
                               : 'bg-slate-50 border-slate-200'
                           }`}
                         >
-                          <span className="text-[10px] font-bold text-slate-700 w-12 flex items-center gap-0.5">
+                          <span className="text-[10px] font-bold text-slate-700 w-12 flex items-center gap-0.5 shrink-0">
                             <Sun className="w-3 h-3 text-amber-500" /> 午前
                           </span>
                           <div className="flex items-center gap-1">
@@ -1266,10 +1275,13 @@ export default function AdminCheckManagementPage() {
                               placeholder="立"
                               value={morningAssign.standGroup ?? ''}
                               onChange={(e) => {
+                                const rawVal = e.target.value.trim();
+                                const parsed =
+                                  rawVal === '' ? null : Number(rawVal);
                                 const val =
-                                  e.target.value.trim() === ''
-                                    ? null
-                                    : Math.max(1, Number(e.target.value));
+                                  parsed !== null && Number.isFinite(parsed)
+                                    ? Math.max(1, Math.floor(parsed))
+                                    : null;
                                 handleAssignmentChange(
                                   p.id,
                                   'morning',
@@ -1283,6 +1295,18 @@ export default function AdminCheckManagementPage() {
                                   : 'bg-white border border-slate-300 text-slate-900 focus:border-slate-900'
                               }`}
                             />
+                            {morningAssign.standGroup !== null && (
+                              <span
+                                className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-700 shrink-0 whitespace-nowrap"
+                                title={`第${morningAssign.standGroup}立は招集単位「第${calculateGroupFromStand(morningAssign.standGroup)}組」です`}
+                              >
+                                第
+                                {calculateGroupFromStand(
+                                  morningAssign.standGroup,
+                                )}
+                                組
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-1">
                             <span className="text-[10px] text-slate-500">
@@ -1332,7 +1356,7 @@ export default function AdminCheckManagementPage() {
                               : 'bg-amber-50/60 border-amber-200'
                           }`}
                         >
-                          <span className="text-[10px] font-bold text-amber-900 w-12 flex items-center gap-0.5">
+                          <span className="text-[10px] font-bold text-amber-900 w-12 flex items-center gap-0.5 shrink-0">
                             <Moon className="w-3 h-3 text-slate-700" /> 午後
                           </span>
                           <div className="flex items-center gap-1">
@@ -1345,10 +1369,13 @@ export default function AdminCheckManagementPage() {
                               placeholder="立"
                               value={afternoonAssign.standGroup ?? ''}
                               onChange={(e) => {
+                                const rawVal = e.target.value.trim();
+                                const parsed =
+                                  rawVal === '' ? null : Number(rawVal);
                                 const val =
-                                  e.target.value.trim() === ''
-                                    ? null
-                                    : Math.max(1, Number(e.target.value));
+                                  parsed !== null && Number.isFinite(parsed)
+                                    ? Math.max(1, Math.floor(parsed))
+                                    : null;
                                 handleAssignmentChange(
                                   p.id,
                                   'afternoon',
@@ -1362,6 +1389,18 @@ export default function AdminCheckManagementPage() {
                                   : 'bg-white border border-amber-300 text-slate-900 focus:border-amber-600'
                               }`}
                             />
+                            {afternoonAssign.standGroup !== null && (
+                              <span
+                                className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-200/80 text-amber-950 shrink-0 whitespace-nowrap"
+                                title={`第${afternoonAssign.standGroup}立は招集単位「第${calculateGroupFromStand(afternoonAssign.standGroup)}組」です`}
+                              >
+                                第
+                                {calculateGroupFromStand(
+                                  afternoonAssign.standGroup,
+                                )}
+                                組
+                              </span>
+                            )}
                           </div>
                           <div className="flex items-center gap-1">
                             <span className="text-[10px] text-amber-800">
