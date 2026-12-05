@@ -25,7 +25,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import {
-  ArrowLeft,
   Mail,
   Send,
   CheckCircle2,
@@ -293,30 +292,18 @@ export default function ContactPage() {
   return (
     <main className="min-h-screen bg-slate-100 p-4 md:p-8 flex flex-col items-center justify-start">
       <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-lg shadow-sm p-6 md:p-8 space-y-6">
-        <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-bold bg-slate-900 text-white px-2.5 py-0.5 rounded inline-flex items-center gap-1">
-                <Mail className="w-3.5 h-3.5 text-amber-400" /> お問い合わせ
-              </span>
-            </div>
-            <h1 className="text-xl font-black text-slate-900 pt-1">
-              第5回めんたいこ杯争奪弓道大会 お問い合わせフォーム
-            </h1>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              大会要項・エントリー・入金確認・当日の運営等に関するご質問はこちらからお送りください。送信後、ご入力のメールアドレス宛に受付確認メールが自動送信されます。
-            </p>
+        <div className="space-y-1 border-b border-slate-200 pb-4">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-bold bg-slate-900 text-white px-2.5 py-0.5 rounded inline-flex items-center gap-1">
+              <Mail className="w-3.5 h-3.5 text-amber-400" /> お問い合わせ
+            </span>
           </div>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => router.push('/')}
-            className="text-xs font-semibold shrink-0"
-          >
-            <ArrowLeft className="w-3.5 h-3.5 mr-1" /> トップへ戻る
-          </Button>
+          <h1 className="text-xl font-black text-slate-900 pt-1">
+            第5回めんたいこ杯争奪弓道大会 お問い合わせフォーム
+          </h1>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            大会要項・エントリー・入金確認・当日の運営等に関するご質問はこちらからお送りください。送信後、ご入力のメールアドレス宛に受付確認メールが自動送信されます。
+          </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5 text-xs" noValidate>
