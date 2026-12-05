@@ -168,7 +168,9 @@ export default function ContactPage() {
           result.detail ||
           `メール送信サーバーエラーが発生しました（HTTP ${response.status}）。`;
         setErrorMessage(detail);
-        setShowDirectEmailFallback(response.status >= 500 || response.status === 404);
+        setShowDirectEmailFallback(
+          response.status >= 500 || response.status === 404,
+        );
         return;
       }
 
@@ -273,22 +275,14 @@ export default function ContactPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div>
             <Button
               type="button"
-              variant="outline"
               onClick={() => router.push('/guidelines')}
-              className="w-full text-xs font-bold border-slate-300 h-11"
+              className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs h-11"
             >
               <FileText className="w-3.5 h-3.5 mr-1.5" />
               大会要項を見る
-            </Button>
-            <Button
-              type="button"
-              onClick={() => router.push('/')}
-              className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs h-11"
-            >
-              大会ポータルトップへ戻る
             </Button>
           </div>
         </div>
