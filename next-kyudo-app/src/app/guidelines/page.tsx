@@ -6,6 +6,7 @@
  * - Firebase Firestoreから最新のエントリー期間設定（entryStartDate, entryEndDate, isEntryEnabled）をリアルタイムで取得し、
  *   受付期間外の場合はエントリー画面への遷移を自動的にブロック。
  * - 協賛企業および個人協賛の名称横に公式Webサイト・SNSへの外部リンク（別タブ遷移）を設置。
+ * - 大会・エントリーに関する質問用のお問い合わせフォーム（/contact）への導線をヘッダーおよびページ最下部に配置。
  *
  * フールプルーフ設計:
  * - 同意チェックボックスにチェックを入れないと「エントリー画面へ進む」ボタンが活性化しない。
@@ -19,6 +20,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
@@ -41,6 +43,7 @@ import {
   Clock,
   Building2,
   User,
+  Mail,
 } from 'lucide-react';
 
 // フェイルセーフ: Firestore未接続またはドキュメント不在時の安全側初期データ
@@ -151,10 +154,17 @@ export default function GuidelinesPage() {
       <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-lg shadow-sm p-6 md:p-8 space-y-8">
         {/* ヘッダー・大会名 */}
         <div className="border-b border-slate-200 pb-5">
-          <div className="flex items-center gap-2 mb-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
             <span className="text-xs font-bold bg-red-600 text-white px-2.5 py-0.5 rounded">
               大会要項・参加同意事項
             </span>
+            <Link
+              href="/contact"
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 hover:text-slate-950 bg-slate-50 hover:bg-slate-100 border border-slate-300 px-3 py-1.5 rounded-md transition-colors"
+            >
+              <Mail className="w-3.5 h-3.5 text-slate-600" />
+              大会に関するお問い合わせ
+            </Link>
           </div>
           <h1 className="text-2xl md:text-3xl font-black text-slate-900 mb-2">
             第5回めんたいこ杯争奪弓道大会
@@ -604,6 +614,28 @@ export default function GuidelinesPage() {
                     : '同意してエントリー入力フォームへ進む'}
             <ArrowRight className="w-5 h-5 ml-2" />
           </Button>
+        </section>
+
+        {/* 大会・エントリーに関するお問い合わせ導線 */}
+        <section className="pt-4 border-t border-slate-200">
+          <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1 text-xs">
+              <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                <Mail className="w-4 h-4 text-slate-700" />
+                大会要項・エントリーに関するご質問
+              </p>
+              <p className="text-slate-600 leading-relaxed">
+                服装・所作サポート・参加費送金・運営スタッフ協力等についてご不明な点がございましたら、お問い合わせフォームより運営事務局までご連絡ください。
+              </p>
+            </div>
+            <Link
+              href="/contact"
+              className="inline-flex items-center justify-center gap-1.5 shrink-0 bg-white hover:bg-slate-100 text-slate-900 font-bold text-xs px-4 py-2.5 rounded-md border border-slate-300 shadow-2xs transition-colors"
+            >
+              お問い合わせフォームへ
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          </div>
         </section>
       </div>
     </main>
