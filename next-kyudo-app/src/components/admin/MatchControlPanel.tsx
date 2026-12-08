@@ -1,26 +1,31 @@
 /**
- * 【大会進行管理 / 順送り組別招集制御（第1組→第2組→第3組）・誤押下キャンセル（Undo）・FCM送信ログリアルタイム可視化コンソール】
+ * 【大会進行管理 / 順送り組別招集制御（0名組・5名未満組・終盤送り対応）・誤押下キャンセル（Undo）・FCM送信ログリアルタイム可視化コンソール】
  *
  * 役割:
  * 1. 各ステージ（第1〜第3ステージ）において、第1組（第1・2立）、第2組（第3・4立）…を昇順で縦リスト表示。
- * 2. 招集ボタンの順送り制御（第1組 → 第2組 → 第3組…）:
+ * 2. 招集ボタンの順送り制御（第1組 → 第2組 → 第3組… → 終盤進行送り）:
  *    - 未招集時（初期状態）は「第1組」の招集ボタンのみ押下可能。
- *    - 第 N 組を招集した後は、解除操作を挟まずにそのまま次の「第 N+1 組を招集する」ボタンを押下可能。
- * 3. 第 N 組の「招集ボタン」を押下した際、以下の連鎖ステータスを自動計算・表示し、Firestoreの選手データへ一括反映:
+ *    - 第 N 組を招集した後は、解除操作を挟まずにそのまま次の「第 N+1 組」を押下可能。
+ *    - 選手が5名未満の組や0名の組（空組）であっても進行を止めずに空送り可能。
+ *    - 最終組（第 totalGroups 組）招集後も、最大 totalGroups + 4 まで終盤進行送り（空送り）を行い、
+ *      最終組および直前組を「控え待機中 → 行射中 → 行射終了」まで送り切ることが可能。
+ * 3. 第 N 組（または終盤送りステップ N）を押下した際、以下の連鎖ステータスを自動計算・表示し、Firestoreの選手データへ一括反映:
  *    - 押下した組 (第 N 組)           : 「現在招集中」 (progressStatus = 'CALLED')
  *    - 1つ前・2つ前の組 (N-1, N-2 組) : 「控え待機中」 (progressStatus = 'IN_STAND')
  *    - 3つ前の組 (第 N-3 組)          : 「行射中」     (progressStatus = 'SHOOTING')
  *    - 4つ前以前の組 (第 N-4 組以下)  : 「行射終了」   (progressStatus = 'FINISHED')
  * 4. 誤押下時のキャンセル（Undo）機能と全招集解除機能:
- *    - 間違えて第 N 組を押した際、「誤押下キャンセル」ボタンで1つ前の組（第 N-1 組招集中、N=1 の場合は未招集状態）へ即座にロールバック。
- *    - 「全招集状態を解除」ボタンを押した際は、matches と entries の進行ステータスをすべてクリアし、/standby や /results の表記を完全消去。
+ *    - 間違えて第 N 組（または終盤送り）を押した際、「誤押下キャンセル」ボタンで1つ前（N-1、N=1 の場合は未招集状態）へ即座にロールバック。
+ *    - 「全招集状態を解除」ボタンを押した際は、matches と entries の進行ステータスをすべてクリアし、/standby・/results・/signage の表記を完全消去。
  *
  * フールプルーフ設計（事故前・対人間）:
  * - 次の順番の組（第 N+1 組）以外の招集ボタンは非活性化（disabled）し、順番飛ばし（第1組の次に第3組を押す等）を入口で完全遮断。
+ * - 0名組や終盤送りの押下時は確認ダイアログに「対象0名・進行送り（FCM通知なし）」である旨を明示。
  * - シードデータ投入処理に「既にデータが存在する場合はブロックする」ガードを維持し、本番データの破壊を防止。
  *
  * フェイルセーフ設計（事故後・対故障）:
  * - 参加選手データが0件、またはFirestoreドキュメントが未生成の状態でもクラッシュせず安全側デフォルトで稼働。
+ * - 終盤送り時は totalGroups を超える存在しない組番号を shootingStandGroup / standbyStandGroups に含めない安全フィルタを適用。
  * - 通信エラー時はエラーステートへ記録し、UIの永久ロックを finally ブロックで確実に解除。
  */
 
@@ -74,6 +79,7 @@ import {
   ShieldAlert,
   RotateCcw,
   ArrowRight,
+  FastForward,
 } from 'lucide-react';
 
 interface MatchControlPanelProps {
@@ -90,7 +96,7 @@ interface MatchState {
   currentStandGroup: number;
   totalStandGroups: number;
   activeCallRound: StandRoundIndex | null; // 現在招集中のステージ（nullなら招集中なし）
-  activeCallGroup: number | null; // 現在招集中の組番号（nullなら招集中なし）
+  activeCallGroup: number | null; // 現在進行中の招集ステップ番号（1..totalGroups=実組、totalGroups+1..totalGroups+4=終盤送り）
   status: '進行中' | '競技終了' | '中断';
 }
 
@@ -112,6 +118,7 @@ type GroupProgressRole =
 const PLAYERS_PER_STAND = 5;
 const STANDS_PER_GROUP = 2;
 const PLAYERS_PER_GROUP = PLAYERS_PER_STAND * STANDS_PER_GROUP;
+const TRAILING_FLUSH_STEPS = 4; // 最終組を「控え1→控え2→行射中→行射終了」まで送り切るためのステップ数
 
 const DEFAULT_MATCH_STATE: MatchState = {
   matchId: 'match_2026_mentaiko',
@@ -172,22 +179,22 @@ function hasConfirmedStageScore(
 }
 
 /**
- * 現在招集中の組番号 (calledGroup) を基準として、対象組 (groupNumber) の状態を算出する純粋関数
- * - groupNumber === calledGroup                -> 'CALLED'   (現在招集中)
- * - groupNumber === calledGroup - 1 または - 2  -> 'STANDBY'  (控え待機中)
- * - groupNumber === calledGroup - 3            -> 'SHOOTING' (行射中)
- * - groupNumber <= calledGroup - 4             -> 'FINISHED' (行射終了)
- * - groupNumber > calledGroup                  -> 'WAITING'  (未招集)
+ * 現在招集ステップ番号 (calledStep) を基準として、対象組 (groupNumber) の状態を算出する純粋関数
+ * - groupNumber === calledStep                -> 'CALLED'   (現在招集中)
+ * - groupNumber === calledStep - 1 または - 2 -> 'STANDBY'  (控え待機中)
+ * - groupNumber === calledStep - 3            -> 'SHOOTING' (行射中)
+ * - groupNumber <= calledStep - 4             -> 'FINISHED' (行射終了)
+ * - groupNumber > calledStep                  -> 'WAITING'  (未招集)
  */
 function evaluateGroupRoleByActiveCall(
   groupNumber: number,
-  calledGroup: number | null,
+  calledStep: number | null,
   isSameRound: boolean,
 ): GroupProgressRole {
-  if (!isSameRound || calledGroup === null || calledGroup <= 0) {
+  if (!isSameRound || calledStep === null || calledStep <= 0) {
     return 'WAITING';
   }
-  const diff = calledGroup - groupNumber;
+  const diff = calledStep - groupNumber;
   if (diff === 0) return 'CALLED';
   if (diff === 1 || diff === 2) return 'STANDBY';
   if (diff === 3) return 'SHOOTING';
@@ -211,6 +218,28 @@ function mapRoleToProgressStatus(role: GroupProgressRole): ProgressStatus {
     default:
       return 'WAITING';
   }
+}
+
+/**
+ * 指定ステップ番号から、実在する組範囲（1..totalGroups）内の控え組・行射組を算出する
+ */
+function computeBoundedPipelineGroups(
+  stepNumber: number,
+  totalGroups: number,
+): { standbyGroups: number[]; shootingGroup: number | null } {
+  const standbyGroups: number[] = [];
+  if (stepNumber - 2 >= 1 && stepNumber - 2 <= totalGroups) {
+    standbyGroups.push(stepNumber - 2);
+  }
+  if (stepNumber - 1 >= 1 && stepNumber - 1 <= totalGroups) {
+    standbyGroups.push(stepNumber - 1);
+  }
+  const shootingGroup =
+    stepNumber - 3 >= 1 && stepNumber - 3 <= totalGroups
+      ? stepNumber - 3
+      : null;
+
+  return { standbyGroups, shootingGroup };
 }
 
 export function MatchControlPanel({
@@ -531,19 +560,38 @@ export function MatchControlPanel({
     return Array.from({ length: totalGroups }, (_, i) => i + 1);
   }, [participants, matchState.totalStandGroups]);
 
-  // 現在いずれかの組が「招集中」かどうかの判定フラグ
+  const totalGroups = groupNumbersList.length;
+  // 最終組を「行射終了」まで完全に送り切る最大ステップ番号
+  const maxProgressStep = totalGroups + TRAILING_FLUSH_STEPS;
+
+  // 現在いずれかの組（または終盤進行送り）が稼働中かどうかの判定フラグ
   const isAnyGroupCurrentlyCalled = useMemo(() => {
     return (
       matchState.activeCallGroup !== null && matchState.activeCallRound !== null
     );
   }, [matchState.activeCallGroup, matchState.activeCallRound]);
 
+  const isSameRoundAsActive =
+    isAnyGroupCurrentlyCalled &&
+    matchState.activeCallRound === matchState.currentRound;
+
+  const isTrailingAdvanceMode =
+    isAnyGroupCurrentlyCalled &&
+    matchState.activeCallGroup !== null &&
+    matchState.activeCallGroup > totalGroups;
+
+  const isAllGroupsFinished =
+    isSameRoundAsActive &&
+    matchState.activeCallGroup !== null &&
+    matchState.activeCallGroup >= maxProgressStep;
+
   /**
-   * 【順送り招集ロジック】
-   * 現ステージにおいて「次に押下可能な組番号（nextCallableGroup）」を算出する。
-   * - まだどの組も招集されていない場合: 第 1 組
-   * - 現在 第 N 組が招集中の場合      : 第 N + 1 組
-   * - 別ステージが招集中の場合        : null（別ステージの招集を完了・解除するまでロック）
+   * 【順送り招集ロジック（終盤進行送り対応）】
+   * 現ステージにおいて「次に押下可能なステップ番号（nextCallableGroup）」を算出する。
+   * - 未招集時: 第 1 組
+   * - 現在 第 N ステップ進行中（N < totalGroups + 4）: 第 N + 1 ステップ
+   *   ※ N + 1 <= totalGroups の場合は実組（0名組も含む）、N + 1 > totalGroups の場合は終盤進行送り（空送り）
+   * - 全組行射終了済み（N >= totalGroups + 4）または別ステージ招集中: null
    */
   const nextCallableGroup = useMemo((): number | null => {
     if (!isAnyGroupCurrentlyCalled) {
@@ -553,6 +601,9 @@ export function MatchControlPanel({
       matchState.activeCallRound === matchState.currentRound &&
       matchState.activeCallGroup !== null
     ) {
+      if (matchState.activeCallGroup >= maxProgressStep) {
+        return null;
+      }
       return matchState.activeCallGroup + 1;
     }
     return null;
@@ -561,27 +612,40 @@ export function MatchControlPanel({
     matchState.activeCallRound,
     matchState.currentRound,
     matchState.activeCallGroup,
+    maxProgressStep,
   ]);
 
-  // 現在招集中の組 (N) から連動算出される「控え待機中 (N-1, N-2)」「行射中 (N-3)」の組番号サマリ
+  // 現在進行中ステップ (N) から連動算出される「控え待機中」「行射中」の組番号サマリ（実在組 1..totalGroups のみ）
   const activePipelineSummary = useMemo(() => {
     const g = matchState.activeCallGroup;
     const r = matchState.activeCallRound;
     if (!g || !r) return null;
 
-    const standbyGroups: number[] = [];
-    if (g - 2 >= 1) standbyGroups.push(g - 2);
-    if (g - 1 >= 1) standbyGroups.push(g - 1);
-
-    const shootingGroup = g - 3 >= 1 ? g - 3 : null;
+    const { standbyGroups, shootingGroup } = computeBoundedPipelineGroups(
+      g,
+      totalGroups,
+    );
 
     return {
       round: r,
-      calledGroup: g,
+      calledGroup: g <= totalGroups ? g : null,
+      rawStep: g,
       standbyGroups,
       shootingGroup,
     };
-  }, [matchState.activeCallGroup, matchState.activeCallRound]);
+  }, [matchState.activeCallGroup, matchState.activeCallRound, totalGroups]);
+
+  // 終盤進行送りパネル用：次の1ステップを押した後の予測サマリー
+  const nextTrailingPreview = useMemo(() => {
+    if (
+      !isSameRoundAsActive ||
+      nextCallableGroup === null ||
+      nextCallableGroup <= totalGroups
+    ) {
+      return null;
+    }
+    return computeBoundedPipelineGroups(nextCallableGroup, totalGroups);
+  }, [isSameRoundAsActive, nextCallableGroup, totalGroups]);
 
   // ステージ（タブ）切り替えハンドラー
   const handleChangeRound = async (newRound: StandRoundIndex) => {
@@ -590,8 +654,12 @@ export function MatchControlPanel({
     }
 
     if (isAnyGroupCurrentlyCalled && matchState.activeCallRound !== newRound) {
+      const activeLabel =
+        matchState.activeCallGroup! > totalGroups
+          ? '終盤進行送り中'
+          : `第${matchState.activeCallGroup}組が招集中`;
       const proceed = window.confirm(
-        `現在「${getStageLabel(matchState.activeCallRound!)} 第${matchState.activeCallGroup}組」が招集中です。\n表示ステージを「${getStageLabel(newRound)}」へ切り替えますか？（別ステージの招集を開始する場合は、現在の招集状態を解除してください）`,
+        `現在「${getStageLabel(matchState.activeCallRound!)}」は${activeLabel}です。\n表示ステージを「${getStageLabel(newRound)}」へ切り替えますか？（別ステージの招集を開始する場合は、現在の招集状態を解除してください）`,
       );
       if (!proceed) return;
     }
@@ -619,12 +687,12 @@ export function MatchControlPanel({
   };
 
   /**
-   * 【順送り招集ハンドラー（第1組 → 第2組 → 第3組…）】
-   * 現在 第 N-1 組が招集中であっても解除操作不要でそのまま第 N 組を招集でき、
-   * 連鎖ステータス（第N組＝招集中、第N-1/N-2組＝控え待機中、第N-3組＝行射中）を自動更新してFCMプッシュ通知を発報する。
+   * 【順送り招集・空送り進行ハンドラー（第1組 → 第2組 → … → 終盤進行送り）】
+   * 0名組や5名未満組、および最終組以降の終盤送り（totalGroups + 1 .. totalGroups + 4）にも対応。
+   * 連鎖ステータス（N＝招集中、N-1/N-2＝控え待機中、N-3＝行射中、N-4以下＝行射終了）を自動更新する。
    */
   const handleCallGroup = async (
-    targetGroupNumber: number,
+    targetStepNumber: number,
     groupPlayers: Participant[],
     targetTokens: string[],
   ) => {
@@ -636,43 +704,65 @@ export function MatchControlPanel({
       matchState.activeCallRound !== matchState.currentRound
     ) {
       setErrorMessage(
-        `現在「${getStageLabel(matchState.activeCallRound!)} 第${matchState.activeCallGroup}組」が招集中です。別ステージを招集する前に「全招集状態を解除」ボタンを押してください。`,
+        `現在「${getStageLabel(matchState.activeCallRound!)}」が進行中です。別ステージを招集する前に「全招集状態を解除」ボタンを押してください。`,
       );
       return;
     }
 
     // フールプルーフ2: 順番飛ばし（第1組→第3組など）や逆行押下を防止
-    if (nextCallableGroup !== null && targetGroupNumber !== nextCallableGroup) {
+    if (nextCallableGroup !== null && targetStepNumber !== nextCallableGroup) {
       setErrorMessage(
-        `招集ボタンは順番に押下してください。次に招集できるのは「第 ${nextCallableGroup} 組」です。`,
+        `進行ボタンは順番に押下してください。次に実行できるのは「${
+          nextCallableGroup <= totalGroups
+            ? `第 ${nextCallableGroup} 組`
+            : `終盤進行送り（ステップ ${nextCallableGroup - totalGroups}/${TRAILING_FLUSH_STEPS}）`
+        }」です。`,
       );
       return;
     }
 
-    const [firstStand, secondStand] = getStandNumbersByGroup(targetGroupNumber);
+    const isTrailingStep = targetStepNumber > totalGroups;
+    const isEmptyGroup = groupPlayers.length === 0;
+    const [firstStand, secondStand] = getStandNumbersByGroup(targetStepNumber);
 
-    const standbyGroups: number[] = [];
-    if (targetGroupNumber - 2 >= 1) standbyGroups.push(targetGroupNumber - 2);
-    if (targetGroupNumber - 1 >= 1) standbyGroups.push(targetGroupNumber - 1);
-    const shootingGroup =
-      targetGroupNumber - 3 >= 1 ? targetGroupNumber - 3 : null;
+    const { standbyGroups, shootingGroup } = computeBoundedPipelineGroups(
+      targetStepNumber,
+      totalGroups,
+    );
 
     const standbyText =
       standbyGroups.length > 0
         ? standbyGroups.map((g) => `第${g}組`).join('・')
         : '該当なし';
     const shootingText = shootingGroup ? `第${shootingGroup}組` : '該当なし';
-
     const stageName = getStageLabel(matchState.currentRound);
 
+    const isFinalFlushStep = targetStepNumber >= maxProgressStep;
+
+    const confirmHeader = isTrailingStep
+      ? isFinalFlushStep
+        ? '【最終進行送り（全組 行射終了）の確認】'
+        : `【終盤進行送り（空送り ${targetStepNumber - totalGroups}/${TRAILING_FLUSH_STEPS}）の確認】`
+      : isEmptyGroup
+        ? '【空組（出場対象0名）進行送りの確認】'
+        : '【招集呼出の確認（順送り進行）】';
+
+    const calledLine = isTrailingStep
+      ? '● 招集中 (今回呼出)   : 該当なし（全組招集完了・終盤送り）'
+      : isEmptyGroup
+        ? `● 招集中 (今回通過)   : 第 ${targetStepNumber} 組（出場対象 0 名・空送り進行）`
+        : `● 招集中 (今回呼出)   : 第 ${targetStepNumber} 組（第${firstStand}立・第${secondStand}立 / ${groupPlayers.length}名）`;
+
     const confirmed = window.confirm(
-      `【招集呼出の確認（順送り進行）】\n` +
+      `${confirmHeader}\n` +
         `対象ステージ: ${stageName}\n` +
-        `● 招集中 (今回呼出)   : 第 ${targetGroupNumber} 組（第${firstStand}立・第${secondStand}立 / ${groupPlayers.length}名）\n` +
+        `${calledLine}\n` +
         `● 控え待機中 (1・2組前): ${standbyText}\n` +
         `● 行射中 (3組前)       : ${shootingText}\n` +
         `通知配信先トークン: ${targetTokens.length} 件\n\n` +
-        `この内容で進行し、プッシュ通知を発報しますか？`,
+        (isTrailingStep || isEmptyGroup
+          ? 'この内容で進行ステータスを1ステップ進めますか？'
+          : 'この内容で進行し、プッシュ通知を発報しますか？'),
     );
     if (!confirmed) return;
 
@@ -681,8 +771,16 @@ export function MatchControlPanel({
     setStatusMessage('');
 
     const now = Date.now();
-    const titleText = `【招集呼出】第${targetGroupNumber}組（第${firstStand}・${secondStand}立）`;
-    const bodyText = `${stageName} 第${targetGroupNumber}組（第${firstStand}立・第${secondStand}立）の選手は控席・招集所へお集まりください。`;
+    const titleText = isTrailingStep
+      ? `【終盤進行送り】ステップ ${targetStepNumber - totalGroups}/${TRAILING_FLUSH_STEPS}`
+      : isEmptyGroup
+        ? `【空組進行送り】第${targetStepNumber}組（対象0名）`
+        : `【招集呼出】第${targetStepNumber}組（第${firstStand}・${secondStand}立）`;
+    const bodyText = isTrailingStep
+      ? `${stageName} 最終組以降の進行送り（控え: ${standbyText} / 行射中: ${shootingText}）。`
+      : isEmptyGroup
+        ? `${stageName} 第${targetStepNumber}組は対象選手0名のため空送り進行を実行しました。`
+        : `${stageName} 第${targetStepNumber}組（第${firstStand}立・第${secondStand}立）の選手は控席・招集所へお集まりください。`;
 
     try {
       const batch = writeBatch(db);
@@ -690,12 +788,12 @@ export function MatchControlPanel({
       const matchDocRef = doc(db, 'matches', matchId);
       batch.update(matchDocRef, {
         currentRound: matchState.currentRound,
-        currentStandGroup: targetGroupNumber,
+        currentStandGroup: targetStepNumber,
         currentStandNumber: firstStand,
         shootingStandGroup: shootingGroup,
         standbyStandGroups: standbyGroups,
         activeCallRound: matchState.currentRound,
-        activeCallGroup: targetGroupNumber,
+        activeCallGroup: targetStepNumber,
         lastCalledAt: now,
         updatedAt: serverTimestamp(),
       });
@@ -714,7 +812,7 @@ export function MatchControlPanel({
         const playerGroup = Math.ceil(assignedStand / STANDS_PER_GROUP);
         const role = evaluateGroupRoleByActiveCall(
           playerGroup,
-          targetGroupNumber,
+          targetStepNumber,
           true,
         );
         const nextStatus = mapRoleToProgressStatus(role);
@@ -733,7 +831,7 @@ export function MatchControlPanel({
       await addDoc(logsCollectionRef, {
         matchId,
         round: matchState.currentRound,
-        standGroup: targetGroupNumber,
+        standGroup: targetStepNumber,
         firstStandNumber: firstStand,
         secondStandNumber: secondStand,
         title: titleText,
@@ -744,16 +842,33 @@ export function MatchControlPanel({
         sentFailureCount: 0,
         status: targetTokens.length > 0 ? 'SUCCESS' : 'PARTIAL',
         triggerType: 'MANUAL_EXECUTE',
-        errorDetail:
-          targetTokens.length === 0
-            ? '招集状態へ更新済（FCMトークン登録端末0件）'
-            : null,
+        errorDetail: isTrailingStep
+          ? '終盤進行送り完了（新規招集なし・ステータス送りのみ）'
+          : isEmptyGroup
+            ? '出場対象0名の空組として進行送り完了（通知なし）'
+            : targetTokens.length === 0
+              ? '招集状態へ更新済（FCMトークン登録端末0件）'
+              : null,
         createdAt: now,
       });
 
-      setStatusMessage(
-        `【招集中】第 ${targetGroupNumber} 組を「招集中」、${standbyText}を「控え待機中」、${shootingText}を「行射中」に設定しました。次は「第 ${targetGroupNumber + 1} 組」を招集できます。`,
-      );
+      if (isFinalFlushStep) {
+        setStatusMessage(
+          `最終進行送りを完了しました。すべての組が「行射終了」になりました。必要に応じて「全招集状態を解除（クリア）」を押してください。`,
+        );
+      } else if (isTrailingStep) {
+        setStatusMessage(
+          `【終盤送り ${targetStepNumber - totalGroups}/${TRAILING_FLUSH_STEPS}】控え待機中: ${standbyText} / 行射中: ${shootingText} へ進めました。`,
+        );
+      } else {
+        const nextText =
+          targetStepNumber + 1 <= totalGroups
+            ? `次は「第 ${targetStepNumber + 1} 組」へ進めます。`
+            : '全組の招集が完了しました。下部の「終盤進行送り」ボタンで最終組を行射中・終了まで進められます。';
+        setStatusMessage(
+          `${isEmptyGroup ? `【空送り】第 ${targetStepNumber} 組（対象0名）を通過し、` : `【招集中】第 ${targetStepNumber} 組を「招集中」、`}${standbyText}を「控え待機中」、${shootingText}を「行射中」に設定しました。${nextText}`,
+        );
+      }
     } catch (err) {
       console.error('【招集実行エラー】:', err);
       setErrorMessage(
@@ -765,24 +880,29 @@ export function MatchControlPanel({
   };
 
   /**
-   * 【新規実装：誤押下キャンセル（Undo / 1つ前の組へ戻す）ハンドラー】
-   * 間違えて第 N 組の招集ボタンを押してしまった際、1つ前の状態へ正確に戻す。
-   * - 第 2 組以降（N >= 2）をキャンセルした場合:
-   *   activeCallGroup を N - 1 に戻し、全選手のステータスも第 N - 1 組招集時点の連鎖状態へ再計算して戻す。
-   *   （この際、Cloud Functions 側では activeCallGroup が減少するため不要な重複FCM通知が飛ばない安全設計）
-   * - 第 1 組（N === 1）をキャンセルした場合:
-   *   招集前の初期状態（activeCallGroup = null）へ戻し、すべての進行表記を消去する。
+   * 【誤押下キャンセル（Undo / 1つ前のステップへ戻す）ハンドラー】
+   * 間違えて第 N 組（または終盤送り）を押してしまった際、1つ前の状態へ正確に戻す。
    */
-  const handleCancelCurrentGroupCall = async (currentCalledGroup: number) => {
+  const handleCancelCurrentGroupCall = async (currentCalledStep: number) => {
     if (!isDbReady || isProcessing) return;
 
     const targetRound = matchState.activeCallRound ?? matchState.currentRound;
-    const previousGroup =
-      currentCalledGroup > 1 ? currentCalledGroup - 1 : null;
+    const previousStep = currentCalledStep > 1 ? currentCalledStep - 1 : null;
+
+    const currentDesc =
+      currentCalledStep > totalGroups
+        ? `終盤進行送り（ステップ ${currentCalledStep - totalGroups}/${TRAILING_FLUSH_STEPS}）`
+        : `第 ${currentCalledStep} 組`;
+    const prevDesc =
+      previousStep === null
+        ? '未招集（初期状態）'
+        : previousStep > totalGroups
+          ? `終盤進行送り（ステップ ${previousStep - totalGroups}/${TRAILING_FLUSH_STEPS}）`
+          : `第 ${previousStep} 組が招集中`;
 
     const confirmMessage =
-      previousGroup !== null
-        ? `【誤押下キャンセル（1つ前へ戻す）】\n現在招集中の「第 ${currentCalledGroup} 組」の押下をキャンセルし、1つ前の「第 ${previousGroup} 組が招集中」の状態へ戻しますか？`
+      previousStep !== null
+        ? `【誤押下キャンセル（1つ前へ戻す）】\n現在の「${currentDesc}」をキャンセルし、1つ前の「${prevDesc}」の状態へ戻しますか？`
         : `【誤押下キャンセル（初期状態へ戻す）】\n現在招集中の「第 1 組」の押下をキャンセルし、招集前の初期状態へ戻しますか？\n※各ページの「招集中」表記も消去されます。`;
 
     if (!window.confirm(confirmMessage)) return;
@@ -795,23 +915,21 @@ export function MatchControlPanel({
       const batch = writeBatch(db);
       const matchDocRef = doc(db, 'matches', matchId);
 
-      if (previousGroup !== null) {
-        // 第 N-1 組が招集中だった状態へロールバック
-        const [prevFirstStand] = getStandNumbersByGroup(previousGroup);
-        const prevStandbyGroups: number[] = [];
-        if (previousGroup - 2 >= 1) prevStandbyGroups.push(previousGroup - 2);
-        if (previousGroup - 1 >= 1) prevStandbyGroups.push(previousGroup - 1);
-        const prevShootingGroup =
-          previousGroup - 3 >= 1 ? previousGroup - 3 : null;
+      if (previousStep !== null) {
+        const [prevFirstStand] = getStandNumbersByGroup(previousStep);
+        const {
+          standbyGroups: prevStandbyGroups,
+          shootingGroup: prevShootingGroup,
+        } = computeBoundedPipelineGroups(previousStep, totalGroups);
 
         batch.update(matchDocRef, {
           currentRound: targetRound,
-          currentStandGroup: previousGroup,
+          currentStandGroup: previousStep,
           currentStandNumber: prevFirstStand,
           shootingStandGroup: prevShootingGroup,
           standbyStandGroups: prevStandbyGroups,
           activeCallRound: targetRound,
-          activeCallGroup: previousGroup,
+          activeCallGroup: previousStep,
           updatedAt: serverTimestamp(),
         });
 
@@ -828,7 +946,7 @@ export function MatchControlPanel({
           const playerGroup = Math.ceil(assignedStand / STANDS_PER_GROUP);
           const role = evaluateGroupRoleByActiveCall(
             playerGroup,
-            previousGroup,
+            previousStep,
             true,
           );
           const nextStatus = mapRoleToProgressStatus(role);
@@ -843,10 +961,9 @@ export function MatchControlPanel({
 
         await batch.commit();
         setStatusMessage(
-          `第 ${currentCalledGroup} 組の招集押下をキャンセルし、1つ前の「第 ${previousGroup} 組 招集中」の状態へ戻しました。`,
+          `「${currentDesc}」をキャンセルし、1つ前の「${prevDesc}」の状態へ戻しました。`,
         );
       } else {
-        // 第1組の押下をキャンセルした場合は未招集（初期状態）へ完全リセット
         batch.update(matchDocRef, {
           currentStandGroup: 1,
           currentStandNumber: 1,
@@ -892,18 +1009,18 @@ export function MatchControlPanel({
 
   /**
    * 【全招集状態の解除（完了）ハンドラー】
-   * ステージの招集がすべて終わった際や、進行表記をすべて消去したい際に実行。
-   * matches ドキュメントの連動フィールドをすべて null / 空配列にクリアし、
-   * entries 内の CALLED / IN_STAND / SHOOTING ステータスを一括で WAITING（スコア確定済なら FINISHED）へリセットする。
+   * ステージの招集・行射がすべて終わった際や、進行表記をすべて消去したい際に実行。
    */
-  const handleReleaseCallGroup = async (
-    targetGroupNumber: number,
-    _groupPlayers: Participant[],
-  ) => {
+  const handleReleaseCallGroup = async (targetStepNumber: number) => {
     if (!isDbReady || isProcessing) return;
 
+    const currentLabel =
+      targetStepNumber > totalGroups
+        ? `終盤進行送り中（ステップ ${targetStepNumber - totalGroups}/${TRAILING_FLUSH_STEPS}）`
+        : `第 ${targetStepNumber} 組 招集中`;
+
     const confirmed = window.confirm(
-      `現在の招集進行状態（第 ${targetGroupNumber} 組 招集中）をすべて解除（クリア）しますか？\n※解除すると、/standby および /results ページの「行射中」「控え待機中」「招集中」の表記がすべて削除されます。`,
+      `現在の招集進行状態（${currentLabel}）をすべて解除（クリア）しますか？\n※解除すると、/standby・/results・/signage の「行射中」「控え待機中」「招集中」の表記がすべてクリアされます。`,
     );
     if (!confirmed) return;
 
@@ -915,7 +1032,6 @@ export function MatchControlPanel({
       const batch = writeBatch(db);
       const targetRound = matchState.activeCallRound ?? matchState.currentRound;
 
-      // 1. matches ドキュメントの招集中・行射中・控え待機中フィールドをすべてクリア
       const matchDocRef = doc(db, 'matches', matchId);
       batch.update(matchDocRef, {
         activeCallRound: null,
@@ -925,7 +1041,6 @@ export function MatchControlPanel({
         updatedAt: serverTimestamp(),
       });
 
-      // 2. entries コレクション内で CALLED / IN_STAND / SHOOTING になっている全選手を WAITING（またはスコア確定済みなら FINISHED）へ一括リセット
       participants.forEach((p) => {
         if (
           p.progressStatus === 'CALLED' ||
@@ -947,7 +1062,7 @@ export function MatchControlPanel({
       await batch.commit();
 
       setStatusMessage(
-        `招集状態をすべて解除し、「行射中・控え待機中・招集中」の表記をクリアしました。`,
+        '招集状態をすべて解除し、「行射中・控え待機中・招集中」の表記をクリアしました。',
       );
       setTimeout(() => setStatusMessage(''), 4000);
     } catch (err) {
@@ -1016,14 +1131,14 @@ export function MatchControlPanel({
               本部進行・招集管理
             </span>
             <span className="text-xs bg-slate-100 text-slate-800 px-2 py-0.5 rounded font-mono font-bold">
-              全 {groupNumbersList.length} 組編成 (1組＝2立・10名)
+              全 {totalGroups} 組編成 (1組＝2立・最大10名)
             </span>
           </div>
           <h3 className="font-black text-slate-900 text-lg">
             ステージ別 組一覧・順送り招集コンソール（第1組 → 第2組 → 第3組）
           </h3>
           <p className="text-xs text-slate-500 font-medium">
-            第1組から順番に招集ボタンを押すだけで次の組へ進行します。誤って押した場合は「誤押下キャンセル」で1つ前の組へ戻せます。
+            第1組から順番に招集ボタンを押すだけで次の組へ進行します。選手0名・5名未満の組や最終組以降も空送りで行射中・行射終了まで進められます。
           </p>
         </div>
 
@@ -1124,19 +1239,35 @@ export function MatchControlPanel({
         <div
           className={`p-4 rounded-2xl border-2 transition-all flex flex-col justify-between ${
             isAnyGroupCurrentlyCalled
-              ? 'bg-amber-50 border-amber-500 shadow-sm'
+              ? isTrailingAdvanceMode
+                ? 'bg-indigo-50/90 border-indigo-400 shadow-sm'
+                : 'bg-amber-50 border-amber-500 shadow-sm'
               : 'bg-slate-50 border-slate-200'
           }`}
         >
           <div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-black text-amber-950 flex items-center gap-1.5">
-                <BellRing className="w-4 h-4 text-amber-600 animate-pulse" />
-                現在招集中（押下した組）
+                <BellRing
+                  className={`w-4 h-4 ${
+                    isTrailingAdvanceMode
+                      ? 'text-indigo-600'
+                      : 'text-amber-600 animate-pulse'
+                  }`}
+                />
+                {isTrailingAdvanceMode
+                  ? '終盤進行送り中'
+                  : '現在招集中（押下した組）'}
               </span>
-              {isAnyGroupCurrentlyCalled && nextCallableGroup ? (
+              {isAllGroupsFinished ? (
+                <span className="inline-flex items-center gap-1 text-[10px] font-black bg-emerald-600 text-white px-2 py-0.5 rounded-full">
+                  全組 行射終了
+                </span>
+              ) : isAnyGroupCurrentlyCalled && nextCallableGroup ? (
                 <span className="inline-flex items-center gap-1 text-[10px] font-black bg-amber-500 text-slate-950 px-2 py-0.5 rounded-full">
-                  次は 第{nextCallableGroup}組 を招集可能
+                  {nextCallableGroup <= totalGroups
+                    ? `次は 第${nextCallableGroup}組 へ`
+                    : `終盤送り ${nextCallableGroup - totalGroups}/${TRAILING_FLUSH_STEPS} 可`}
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
@@ -1146,14 +1277,23 @@ export function MatchControlPanel({
             </div>
             <div className="mt-2 font-mono text-xl sm:text-2xl font-black text-slate-950">
               {isAnyGroupCurrentlyCalled ? (
-                <>
-                  第 {matchState.activeCallGroup} 組
-                  <span className="text-xs font-bold text-amber-900 ml-1.5">
-                    (第{getStandNumbersByGroup(matchState.activeCallGroup!)[0]}
-                    ・{getStandNumbersByGroup(matchState.activeCallGroup!)[1]}
-                    立)
+                isTrailingAdvanceMode ? (
+                  <span className="text-base sm:text-lg text-indigo-950">
+                    {isAllGroupsFinished
+                      ? '全組の行射が完了しました'
+                      : `招集完了（終盤送り ${matchState.activeCallGroup! - totalGroups}/${TRAILING_FLUSH_STEPS}）`}
                   </span>
-                </>
+                ) : (
+                  <>
+                    第 {matchState.activeCallGroup} 組
+                    <span className="text-xs font-bold text-amber-900 ml-1.5">
+                      (第
+                      {getStandNumbersByGroup(matchState.activeCallGroup!)[0]}・
+                      {getStandNumbersByGroup(matchState.activeCallGroup!)[1]}
+                      立)
+                    </span>
+                  </>
+                )
               ) : (
                 <span className="text-sm font-bold text-slate-400">
                   未選択（第1組から順に招集）
@@ -1174,12 +1314,14 @@ export function MatchControlPanel({
                   handleCancelCurrentGroupCall(matchState.activeCallGroup!)
                 }
                 className="h-8 px-2.5 bg-white hover:bg-amber-100 border-amber-400 text-slate-900 text-[11px] font-bold rounded-lg"
-                title="間違えて押した場合、1つ前の組が招集中の状態に戻します"
+                title="間違えて押した場合、1つ前の状態に戻します"
               >
                 <RotateCcw className="w-3 h-3 mr-1 text-amber-700" />
-                {matchState.activeCallGroup! > 1
-                  ? `誤押下キャンセル (第${matchState.activeCallGroup! - 1}組へ戻す)`
-                  : '誤押下キャンセル (未招集へ戻す)'}
+                {matchState.activeCallGroup! > totalGroups + 1
+                  ? `1つ前へ戻す (送り${matchState.activeCallGroup! - 1 - totalGroups}/${TRAILING_FLUSH_STEPS})`
+                  : matchState.activeCallGroup! > 1
+                    ? `誤押下キャンセル (第${matchState.activeCallGroup! - 1}組へ戻す)`
+                    : '誤押下キャンセル (未招集へ戻す)'}
               </Button>
 
               {/* 全招集状態を完全解除して表記をすべて消すボタン */}
@@ -1187,21 +1329,9 @@ export function MatchControlPanel({
                 type="button"
                 size="sm"
                 disabled={isProcessing}
-                onClick={() => {
-                  const [s1, s2] = getStandNumbersByGroup(
-                    matchState.activeCallGroup!,
-                  );
-                  const calledPlayers = participants.filter((p) => {
-                    const st =
-                      p.standAssignments[matchState.activeCallRound!]
-                        ?.standGroup;
-                    return st === s1 || st === s2;
-                  });
-                  handleReleaseCallGroup(
-                    matchState.activeCallGroup!,
-                    calledPlayers,
-                  );
-                }}
+                onClick={() =>
+                  handleReleaseCallGroup(matchState.activeCallGroup!)
+                }
                 className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold rounded-lg"
                 title="招集状態を完全に終了し、各ページの行射中・控え待機中・招集中の表記をすべて消去します"
               >
@@ -1230,7 +1360,9 @@ export function MatchControlPanel({
           {matchState.activeCallRound === 1 &&
             matchState.activeCallGroup !== null && (
               <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-black">
-                第{matchState.activeCallGroup}組招集中
+                {matchState.activeCallGroup > totalGroups
+                  ? '終盤送り中'
+                  : `第${matchState.activeCallGroup}組招集中`}
               </span>
             )}
         </button>
@@ -1250,7 +1382,9 @@ export function MatchControlPanel({
           {matchState.activeCallRound === 2 &&
             matchState.activeCallGroup !== null && (
               <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-black">
-                第{matchState.activeCallGroup}組招集中
+                {matchState.activeCallGroup > totalGroups
+                  ? '終盤送り中'
+                  : `第${matchState.activeCallGroup}組招集中`}
               </span>
             )}
         </button>
@@ -1270,7 +1404,9 @@ export function MatchControlPanel({
           {matchState.activeCallRound === 3 &&
             matchState.activeCallGroup !== null && (
               <span className="ml-1 px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 font-mono text-[10px] font-black">
-                第{matchState.activeCallGroup}組招集中
+                {matchState.activeCallGroup > totalGroups
+                  ? '終盤送り中'
+                  : `第${matchState.activeCallGroup}組招集中`}
               </span>
             )}
         </button>
@@ -1291,7 +1427,7 @@ export function MatchControlPanel({
       )}
 
       {/* ==========================================
-          組別 昇順縦リスト（第1組 → 第2組 → 第3組 の順送り押下＆誤押下キャンセル対応）
+          組別 昇順縦リスト（0名組・5名未満組の空送り＆終盤送り対応）
           ========================================== */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between px-1 gap-2">
@@ -1300,8 +1436,8 @@ export function MatchControlPanel({
             {getStageLabel(matchState.currentRound)}】組別 招集リスト（昇順）
           </span>
           <span className="text-[11px] text-slate-500 font-medium">
-            ※第1組 → 第2組 → 第3組の順に押下できます（1・2組前＝控え待機中 /
-            3組前＝行射中）
+            ※第1組 → 第2組 → …の順に押下（0名組も空送り可能 / 1・2組前＝控え待機中
+            / 3組前＝行射中）
           </span>
         </div>
 
@@ -1344,8 +1480,6 @@ export function MatchControlPanel({
             });
             const groupTokens = Array.from(tokenSet);
 
-            const isSameRoundAsActive =
-              matchState.activeCallRound === matchState.currentRound;
             const groupRole = evaluateGroupRoleByActiveCall(
               groupNumber,
               matchState.activeCallGroup,
@@ -1356,11 +1490,10 @@ export function MatchControlPanel({
             const isThisGroupStandby = groupRole === 'STANDBY';
             const isThisGroupShooting = groupRole === 'SHOOTING';
             const isThisGroupFinished = groupRole === 'FINISHED';
+            const isEmptyGroup = groupPlayers.length === 0;
 
-            // 次に招集すべき順番の組（第1組、または現在招集中組の次の組）であるか判定
             const isNextCallable = nextCallableGroup === groupNumber;
 
-            // すでに招集を通過した組（現在招集中の組より前の組）かどうか
             const isAlreadyPassed =
               isSameRoundAsActive &&
               matchState.activeCallGroup !== null &&
@@ -1414,7 +1547,7 @@ export function MatchControlPanel({
                     {isThisGroupCalled ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-black bg-amber-400 text-slate-950 px-3 py-0.5 rounded-full animate-pulse shadow-2xs">
                         <BellRing className="w-3.5 h-3.5" />
-                        現在招集中
+                        {isEmptyGroup ? '空組通過中' : '現在招集中'}
                       </span>
                     ) : isThisGroupStandby ? (
                       <span className="inline-flex items-center gap-1.5 text-xs font-black bg-blue-600 text-white px-3 py-0.5 rounded-full shadow-2xs">
@@ -1435,7 +1568,7 @@ export function MatchControlPanel({
                     ) : isNextCallable ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-black bg-amber-100 text-amber-950 border border-amber-400 px-2.5 py-0.5 rounded-full">
                         <ArrowRight className="w-3 h-3 text-amber-700" />
-                        次に招集可能
+                        {isEmptyGroup ? '空送り進行可能' : '次に招集可能'}
                       </span>
                     ) : hasBeenCalledInLogs ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full">
@@ -1456,9 +1589,9 @@ export function MatchControlPanel({
                   </div>
 
                   {/* 組内の選手名・所属プレビュー */}
-                  {groupPlayers.length === 0 ? (
+                  {isEmptyGroup ? (
                     <p className="text-xs text-slate-400 font-medium pl-1">
-                      この組に割り当てられた有効な出場選手はいません。
+                      この組に割り当てられた有効な出場選手はいません（空送り進行で前の組を行射中へ進められます）。
                     </p>
                   ) : (
                     <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
@@ -1488,11 +1621,10 @@ export function MatchControlPanel({
                   )}
                 </div>
 
-                {/* 右側：順送り招集ボタン ＆ 誤押下キャンセル（Undo）ボタン */}
+                {/* 右側：順送り招集ボタン（0名組も押下可能）＆ 誤押下キャンセル（Undo）ボタン */}
                 <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-slate-100">
                   {isThisGroupCalled ? (
                     <>
-                      {/* 間違えてこの組を押してしまった場合のキャンセル（1つ前へ戻す）ボタン */}
                       <Button
                         type="button"
                         variant="outline"
@@ -1514,13 +1646,10 @@ export function MatchControlPanel({
                         )}
                       </Button>
 
-                      {/* 招集全体を終了・クリアするボタン */}
                       <Button
                         type="button"
                         disabled={isProcessing}
-                        onClick={() =>
-                          handleReleaseCallGroup(groupNumber, groupPlayers)
-                        }
+                        onClick={() => handleReleaseCallGroup(groupNumber)}
                         className="w-full sm:w-auto h-10 px-3.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-2xs flex items-center justify-center gap-1.5"
                       >
                         <Unlock className="w-3.5 h-3.5 text-amber-400" />
@@ -1528,17 +1657,27 @@ export function MatchControlPanel({
                       </Button>
                     </>
                   ) : isNextCallable ? (
-                    /* 次に押下すべき順番の組（第1組、または現在招集中組の次の組） */
                     <Button
                       type="button"
-                      disabled={isProcessing || groupPlayers.length === 0}
+                      disabled={isProcessing}
                       onClick={() =>
                         handleCallGroup(groupNumber, groupPlayers, groupTokens)
                       }
-                      className="w-full sm:w-auto h-10 px-5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5"
+                      className={`w-full sm:w-auto h-10 px-5 font-black text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5 ${
+                        isEmptyGroup
+                          ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                          : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                      }`}
                     >
                       {isProcessing ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : isEmptyGroup ? (
+                        <>
+                          <FastForward className="w-3.5 h-3.5" />
+                          {groupNumber === 1
+                            ? '第 1 組を通過する（対象0名・開始）'
+                            : `次の 第 ${groupNumber} 組へ進行（対象0名・空送り）`}
+                        </>
                       ) : (
                         <>
                           <Send className="w-3.5 h-3.5" />
@@ -1549,7 +1688,6 @@ export function MatchControlPanel({
                       )}
                     </Button>
                   ) : isAlreadyPassed ? (
-                    /* すでに通過した組（控え待機中・行射中・行射終了） */
                     <Button
                       type="button"
                       disabled={true}
@@ -1565,15 +1703,14 @@ export function MatchControlPanel({
                       ）
                     </Button>
                   ) : (
-                    /* まだ順番が来ていない組（第 N+2 組以降） */
                     <Button
                       type="button"
                       disabled={true}
                       className="w-full sm:w-auto h-10 px-4 bg-slate-200 text-slate-500 font-bold text-xs rounded-xl cursor-not-allowed flex items-center justify-center gap-1.5"
                       title={
                         nextCallableGroup
-                          ? `先に第 ${nextCallableGroup} 組を招集してください`
-                          : '別ステージが招集中です'
+                          ? `先に第 ${nextCallableGroup} 組を進行してください`
+                          : '別ステージが招集中または全組終了済です'
                       }
                     >
                       <Lock className="w-3.5 h-3.5" />
@@ -1586,6 +1723,118 @@ export function MatchControlPanel({
               </div>
             );
           })}
+
+          {/* ==========================================
+              終盤進行送り（空送り）専用カード：最終組招集後に表示し、全組を「行射中→行射終了」まで送り切る
+              ========================================== */}
+          {isSameRoundAsActive &&
+            matchState.activeCallGroup !== null &&
+            matchState.activeCallGroup >= totalGroups && (
+              <div
+                className={`p-4 rounded-2xl border-2 transition-all flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                  isAllGroupsFinished
+                    ? 'bg-emerald-50/90 border-emerald-500 shadow-xs'
+                    : 'bg-indigo-50/90 border-indigo-400 shadow-sm'
+                }`}
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`font-mono text-xs font-black px-3 py-1 rounded-xl ${
+                        isAllGroupsFinished
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-indigo-600 text-white'
+                      }`}
+                    >
+                      終盤進行送り（最終組の行射・終了まで）
+                    </span>
+                    <span className="text-xs font-mono font-bold text-slate-700 bg-white border border-slate-200 px-2.5 py-0.5 rounded-lg">
+                      進捗:{' '}
+                      {Math.max(0, matchState.activeCallGroup - totalGroups)} /{' '}
+                      {TRAILING_FLUSH_STEPS}
+                    </span>
+                  </div>
+
+                  {isAllGroupsFinished ? (
+                    <p className="text-xs text-emerald-900 font-bold">
+                      第 {totalGroups} 組まで全組が「行射終了」になりました。「全招集状態を解除（クリア）」を押して本ステージの進行表示を終了してください。
+                    </p>
+                  ) : (
+                    <p className="text-xs text-indigo-950 font-medium">
+                      全組の招集が完了しました。ボタンを押すごとに残りの組が
+                      「控え待機中 → 行射中 → 行射終了」へ1段階進みます。
+                      {nextTrailingPreview && (
+                        <span className="block mt-0.5 font-mono font-bold text-indigo-900">
+                          次の状態 → 控え:{' '}
+                          {nextTrailingPreview.standbyGroups.length > 0
+                            ? nextTrailingPreview.standbyGroups
+                                .map((g) => `第${g}組`)
+                                .join('・')
+                            : 'なし'}{' '}
+                          / 行射中:{' '}
+                          {nextTrailingPreview.shootingGroup
+                            ? `第${nextTrailingPreview.shootingGroup}組`
+                            : 'なし（全組終了）'}
+                        </span>
+                      )}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-indigo-200/70">
+                  {matchState.activeCallGroup > totalGroups && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={isProcessing}
+                      onClick={() =>
+                        handleCancelCurrentGroupCall(
+                          matchState.activeCallGroup!,
+                        )
+                      }
+                      className="w-full sm:w-auto h-10 px-3.5 bg-white hover:bg-indigo-100 border-indigo-400 text-slate-900 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-indigo-700" />
+                      1つ前へ戻す
+                    </Button>
+                  )}
+
+                  {!isAllGroupsFinished && nextCallableGroup !== null ? (
+                    <Button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() =>
+                        handleCallGroup(nextCallableGroup, [], [])
+                      }
+                      className="w-full sm:w-auto h-10 px-5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5"
+                    >
+                      {isProcessing ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <>
+                          <FastForward className="w-3.5 h-3.5" />
+                          {nextCallableGroup >= maxProgressStep
+                            ? '最終進行送り（全組 行射終了へ）'
+                            : `終盤の進行を1つ進める（送り ${nextCallableGroup - totalGroups}/${TRAILING_FLUSH_STEPS}）`}
+                        </>
+                      )}
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      disabled={isProcessing}
+                      onClick={() =>
+                        handleReleaseCallGroup(matchState.activeCallGroup!)
+                      }
+                      className="w-full sm:w-auto h-10 px-5 bg-slate-900 hover:bg-slate-800 text-white font-black text-xs rounded-xl shadow-xs flex items-center justify-center gap-1.5"
+                    >
+                      <Unlock className="w-3.5 h-3.5 text-amber-400" />
+                      全招集状態を解除（クリア）
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
         </div>
       </div>
 
@@ -1638,7 +1887,9 @@ export function MatchControlPanel({
                           {getStageLabel(log.round)}
                         </span>
                         <span className="ml-1.5 px-2 py-0.5 rounded bg-slate-200 text-slate-800 text-[10px] font-mono font-black">
-                          第 {log.standGroup} 組
+                          {log.standGroup > totalGroups
+                            ? `終盤送り ${log.standGroup - totalGroups}`
+                            : `第 ${log.standGroup} 組`}
                         </span>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
