@@ -6,7 +6,7 @@
  * 1. Firestore の matches（進行設定）および entries（全エントリー選手）をリアルタイム購読。
  * 2. 現在の「行射中」「控え待機中」「招集中」の組および対象立・選手一覧を大型高コントラスト表示。
  * 3. 立番号から calculateGroupFromStand() で組番号（2立＝1組）を自動算出し、本部コンソール・QRカードと完全整合。
- * 4. 午前（第1立・一手）および午後（第2・3立）の自動／手動切替、全画面表示、Wake Lock による画面消灯抑止に対応。
+ * 4. 午前（第1立・一手）および午後（第2・3立）の自動切替、全画面表示、Wake Lock による画面消灯抑止に対応。
  *
  * フールプルーフ設計:
  * - 選手ごとの progressStatus（SHOOTING / IN_STAND / CALLED）と大会設定 currentStandGroup の双方に対応し、
@@ -175,7 +175,6 @@ export default function SignagePage() {
   const [matchState, setMatchState] =
     useState<SignageMatchState>(DEFAULT_MATCH_STATE);
   const [participants, setParticipants] = useState<SignageParticipant[]>([]);
-  const [manualPeriod, setManualPeriod] = useState<SignagePeriod | null>(null);
   const [isConnected, setIsConnected] = useState<boolean>(() => isDbReady);
   const [errorMessage, setErrorMessage] = useState<string>(() =>
     !isDbReady ? 'Firebase データベース設定が未構成です。' : '',
@@ -287,7 +286,9 @@ export default function SignagePage() {
       (err) => {
         console.error('【サイネージ matches 購読エラー】:', err);
         setIsConnected(false);
-        setErrorMessage('進行設定のリアルタイム受信に失敗しました。再接続待機中...');
+        setErrorMessage(
+          '進行設定のリアルタイム受信に失敗しました。再接続待機中...',
+        );
       },
     );
 
@@ -360,23 +361,22 @@ export default function SignagePage() {
       (err) => {
         console.error('【サイネージ entries 購読エラー】:', err);
         setIsConnected(false);
-        setErrorMessage('選手データのリアルタイム受信に失敗しました。再接続待機中...');
+        setErrorMessage(
+          '選手データのリアルタイム受信に失敗しました。再接続待機中...',
+        );
       },
     );
 
     return () => unsubscribe();
   }, []);
 
-  // 有効な区分（手動切替 ＞ Firestore の currentRound ＞ 既定: 午前）
-  const activePeriod: SignagePeriod = useMemo(() => {
-    if (manualPeriod) return manualPeriod;
-    if (matchState.currentRound === 2 || matchState.currentRound === 3) {
-      return 'afternoon';
-    }
-    return 'morning';
-  }, [manualPeriod, matchState.currentRound]);
+  // 有効な区分（Firestore の currentRound に自動連動、未設定時は午前）
+  const activePeriod: SignagePeriod =
+    matchState.currentRound === 2 || matchState.currentRound === 3
+      ? 'afternoon'
+      : 'morning';
 
-  // 選択中の区分（午前＝1、午後＝2）で立順が割り当てられている全組を構築
+  // 進行中の区分（午前＝1、午後＝2）で立順が割り当てられている全組を構築
   const { groupBlocks, totalGroups, totalStands } = useMemo(() => {
     const roundKey: StandRoundIndex = activePeriod === 'morning' ? 1 : 2;
     const standMap = new Map<
@@ -541,7 +541,7 @@ export default function SignagePage() {
 
   return (
     <main className="min-h-screen w-full bg-slate-950 text-white p-4 md:p-6 lg:p-8 flex flex-col gap-5 select-none">
-      {/* 上部ヘッダー・操作バー */}
+      {/* 上部ヘッダーバー */}
       <header className="w-full bg-slate-900 border border-slate-800 rounded-2xl px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-lg">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -568,34 +568,6 @@ export default function SignagePage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* 午前・午後 切替トグル */}
-          <div className="inline-flex items-center bg-slate-950 border border-slate-800 rounded-xl p-1 text-xs font-bold">
-            <button
-              type="button"
-              onClick={() => setManualPeriod('morning')}
-              className={`px-3 py-1.5 rounded-lg flex items-center gap-1 transition-colors ${
-                activePeriod === 'morning'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Sun className="w-3.5 h-3.5" />
-              午前
-            </button>
-            <button
-              type="button"
-              onClick={() => setManualPeriod('afternoon')}
-              className={`px-3 py-1.5 rounded-lg flex items-center gap-1 transition-colors ${
-                activePeriod === 'afternoon'
-                  ? 'bg-sky-400 text-slate-950'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <Moon className="w-3.5 h-3.5" />
-              午後
-            </button>
-          </div>
-
           {/* リアルタイム接続インジケーター */}
           <div
             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold ${
