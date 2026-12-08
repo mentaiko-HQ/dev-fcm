@@ -169,17 +169,6 @@ function formatClockTime(date: Date): string {
   }).format(date);
 }
 
-interface WakeLockSentinelLike {
-  released: boolean;
-  release: () => Promise<void>;
-}
-
-interface NavigatorWithWakeLock extends Navigator {
-  wakeLock?: {
-    request: (type: 'screen') => Promise<WakeLockSentinelLike>;
-  };
-}
-
 export default function SignagePage() {
   const isDbReady = isFirebaseConfigured && isFirestoreAvailable(db);
 
@@ -218,14 +207,20 @@ export default function SignagePage() {
 
   // Screen Wake Lock API による投影中の画面スリープ抑止（非対応環境は無害にスキップ）
   useEffect(() => {
-    let sentinel: WakeLockSentinelLike | null = null;
+    let sentinel: WakeLockSentinel | null = null;
     let isActive = true;
 
     const requestWakeLock = async () => {
       try {
-        const nav = navigator as NavigatorWithWakeLock;
-        if (!nav.wakeLock || !isActive) return;
-        sentinel = await nav.wakeLock.request('screen');
+        if (!isActive || typeof navigator === 'undefined') return;
+        if ('wakeLock' in navigator && navigator.wakeLock) {
+          const acquired = await navigator.wakeLock.request('screen');
+          if (!isActive) {
+            void acquired.release().catch(() => {});
+            return;
+          }
+          sentinel = acquired;
+        }
       } catch {
         // 権限未許可や非対応ブラウザでは何もしない
       }
