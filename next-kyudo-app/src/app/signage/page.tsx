@@ -1,16 +1,18 @@
 /**
- * 【会場大型モニター・プロジェクター投影用 リアルタイム進行サイネージ】
+ * 【会場大型モニター・プロジェクター投影用 リアルタイム進行サイネージ（MatchControlPanel完全整合版）】
  * /signage パスに対応するページコンポーネント。
  *
  * 役割:
- * 1. Firestore の matches（進行設定）および entries（全エントリー選手）をリアルタイム購読。
- * 2. 現在の「行射中」「控え待機中」「招集中」の組および対象立・選手一覧を大型高コントラスト表示。
+ * 1. Firestore の matches（進行設定・招集状態）および entries（全エントリー選手）をリアルタイム購読。
+ * 2. MatchControlPanel の順送り招集ロジック（N＝招集中、N-1/N-2＝控え待機中［最大2組］、N-3＝行射中、N-4以下＝行射終了）に完全一致表示。
  * 3. 立番号から calculateGroupFromStand() で組番号（2立＝1組）を自動算出し、本部コンソール・QRカードと完全整合。
- * 4. 午前（第1立・一手）および午後（第2・3立）の自動切替、全画面表示、Wake Lock による画面消灯抑止に対応。
+ * 4. ステージ表示（第1〜3ステージ）は本部管理画面の currentRound へ完全自動連動（サイネージ画面上の手動切替UIなし）。
+ * 5. 本部からの緊急アナウンス（signageAnnouncement）、全画面表示、Wake Lock による画面消灯抑止に対応。
  *
  * フールプルーフ設計:
- * - 選手ごとの progressStatus（SHOOTING / IN_STAND / CALLED）と大会設定 currentStandGroup の双方に対応し、
- *   どちらの運用方式でも現在組・控え組・招集組が欠落せず表示されるハイブリッド判定を採用。
+ * - activeCallGroup が null（未招集・全招集解除時）または activeCallRound !== currentRound の場合は、
+ *   「行射中」「控え待機中」「招集中」をすべてクリア表示し、下段に第1組からの予定組を表示。
+ * - 招集進行中の下段（招集前待機）は activeCallGroup より大きい組番号のみを表示し、控え組・終了組の誤混入を防止。
  * - 立順未設定（null）の選手や不正値を sanitizeStandGroup / sanitizeStandOrder で安全に除外。
  *
  * フェイルセーフ設計:
@@ -52,16 +54,6 @@ import {
   Target,
 } from 'lucide-react';
 
-type SignagePeriod = 'morning' | 'afternoon';
-
-type SignageProgressStatus =
-  | 'WAITING'
-  | 'CALLED'
-  | 'IN_STAND'
-  | 'SHOOTING'
-  | 'FINISHED'
-  | 'COMPLETED';
-
 type SignageCheckInStatus = 'UNCHECKED' | 'CHECKED_IN' | 'ABSENT';
 
 interface SignageParticipant {
@@ -70,7 +62,7 @@ interface SignageParticipant {
   name: string;
   organization: string;
   checkInStatus: SignageCheckInStatus;
-  progressStatus: SignageProgressStatus;
+  qualificationStatus: string;
   standAssignments: Record<
     StandRoundIndex,
     { standGroup: number | null; standOrder: StandOrderIndex | null }
@@ -80,9 +72,11 @@ interface SignageParticipant {
 interface SignageMatchState {
   matchId: string;
   title: string;
-  currentStandGroup: number;
-  callingGroup: number | null;
-  currentRound: StandRoundIndex | null;
+  currentRound: StandRoundIndex;
+  activeCallRound: StandRoundIndex | null;
+  activeCallGroup: number | null;
+  shootingStandGroup: number | null;
+  standbyStandGroups: number[];
   status: string;
   announcement: string;
 }
@@ -99,9 +93,6 @@ interface GroupBlock {
   groupNumber: number;
   stands: StandSlotGroup[];
   totalPlayers: number;
-  hasShooting: boolean;
-  hasInStand: boolean;
-  hasCalled: boolean;
 }
 
 const MATCH_ID = 'match_2026_mentaiko';
@@ -117,30 +108,14 @@ const ORDER_LABELS: Record<StandOrderIndex, string> = {
 const DEFAULT_MATCH_STATE: SignageMatchState = {
   matchId: MATCH_ID,
   title: '第5回めんたいこ杯争奪弓道大会',
-  currentStandGroup: 1,
-  callingGroup: null,
-  currentRound: null,
-  status: 'IN_PROGRESS',
+  currentRound: 1,
+  activeCallRound: null,
+  activeCallGroup: null,
+  shootingStandGroup: null,
+  standbyStandGroups: [],
+  status: '進行中',
   announcement: '',
 };
-
-function sanitizeProgressStatus(val: unknown): SignageProgressStatus {
-  const valid: SignageProgressStatus[] = [
-    'WAITING',
-    'CALLED',
-    'IN_STAND',
-    'SHOOTING',
-    'FINISHED',
-    'COMPLETED',
-  ];
-  if (
-    typeof val === 'string' &&
-    valid.includes(val as SignageProgressStatus)
-  ) {
-    return val as SignageProgressStatus;
-  }
-  return 'WAITING';
-}
 
 function sanitizeCheckInStatus(val: unknown): SignageCheckInStatus {
   if (val === 'CHECKED_IN' || val === 'ABSENT') return val;
@@ -160,6 +135,14 @@ function parsePositiveInt(val: unknown): number | null {
   return null;
 }
 
+function parsePositiveIntArray(val: unknown): number[] {
+  if (!Array.isArray(val)) return [];
+  const parsed = val
+    .map((item) => parsePositiveInt(item))
+    .filter((num): num is number => num !== null);
+  return Array.from(new Set(parsed)).sort((a, b) => a - b);
+}
+
 function formatClockTime(date: Date): string {
   return new Intl.DateTimeFormat('ja-JP', {
     hour: '2-digit',
@@ -167,6 +150,19 @@ function formatClockTime(date: Date): string {
     second: '2-digit',
     hour12: false,
   }).format(date);
+}
+
+function getStageHeading(round: StandRoundIndex): string {
+  switch (round) {
+    case 1:
+      return '第1ステージ（午前・一手 2射）';
+    case 2:
+      return '第2ステージ（午後・一手 2射）';
+    case 3:
+      return '第3ステージ（午後・四矢 4射）';
+    default:
+      return '第1ステージ（午前・一手 2射）';
+  }
 }
 
 export default function SignagePage() {
@@ -243,7 +239,7 @@ export default function SignagePage() {
     };
   }, []);
 
-  // matches ドキュメントのリアルタイム購読
+  // matches ドキュメントのリアルタイム購読（MatchControlPanel と同一フィールド体系）
   useEffect(() => {
     if (!isFirebaseConfigured || !isFirestoreAvailable(db)) return;
 
@@ -258,8 +254,25 @@ export default function SignagePage() {
         const data = snap.data() as Record<string, unknown>;
 
         const rawRound = parsePositiveInt(data.currentRound);
-        const safeRound: StandRoundIndex | null =
-          rawRound === 1 || rawRound === 2 || rawRound === 3 ? rawRound : null;
+        const safeRound: StandRoundIndex =
+          rawRound === 1 || rawRound === 2 || rawRound === 3 ? rawRound : 1;
+
+        const safeActiveCallGroup = parsePositiveInt(data.activeCallGroup);
+        const rawActiveCallRound = parsePositiveInt(data.activeCallRound);
+        const safeActiveCallRound: StandRoundIndex | null =
+          safeActiveCallGroup !== null &&
+          (rawActiveCallRound === 1 ||
+            rawActiveCallRound === 2 ||
+            rawActiveCallRound === 3)
+            ? rawActiveCallRound
+            : safeActiveCallGroup !== null
+              ? safeRound
+              : null;
+
+        const safeShootingGroup = parsePositiveInt(data.shootingStandGroup);
+        const safeStandbyGroups = parsePositiveIntArray(
+          data.standbyStandGroups,
+        );
 
         setMatchState((prev) => ({
           ...prev,
@@ -267,10 +280,11 @@ export default function SignagePage() {
             typeof data.title === 'string' && data.title.trim() !== ''
               ? data.title
               : prev.title,
-          currentStandGroup:
-            parsePositiveInt(data.currentStandGroup) ?? prev.currentStandGroup,
-          callingGroup: parsePositiveInt(data.callingGroup),
           currentRound: safeRound,
+          activeCallRound: safeActiveCallRound,
+          activeCallGroup: safeActiveCallGroup,
+          shootingStandGroup: safeShootingGroup,
+          standbyStandGroups: safeStandbyGroups,
           status:
             typeof data.status === 'string' && data.status.trim() !== ''
               ? data.status
@@ -334,7 +348,10 @@ export default function SignagePage() {
             organization:
               typeof raw.organization === 'string' ? raw.organization : '',
             checkInStatus: sanitizeCheckInStatus(raw.checkInStatus),
-            progressStatus: sanitizeProgressStatus(raw.progressStatus),
+            qualificationStatus:
+              typeof raw.qualificationStatus === 'string'
+                ? raw.qualificationStatus
+                : 'ACTIVE',
             standAssignments: {
               1: {
                 standGroup: sanitizeStandGroup(
@@ -370,15 +387,11 @@ export default function SignagePage() {
     return () => unsubscribe();
   }, []);
 
-  // 有効な区分（Firestore の currentRound に自動連動、未設定時は午前）
-  const activePeriod: SignagePeriod =
-    matchState.currentRound === 2 || matchState.currentRound === 3
-      ? 'afternoon'
-      : 'morning';
+  const isMorning = matchState.currentRound === 1;
 
-  // 進行中の区分（午前＝1、午後＝2）で立順が割り当てられている全組を構築
+  // 現在のステージ（午前＝1、午後＝2/3）で立順が割り当てられている全組を構築
   const { groupBlocks, totalGroups, totalStands } = useMemo(() => {
-    const roundKey: StandRoundIndex = activePeriod === 'morning' ? 1 : 2;
+    const roundKey: StandRoundIndex = matchState.currentRound;
     const standMap = new Map<
       number,
       Array<{ order: StandOrderIndex; participant: SignageParticipant }>
@@ -426,13 +439,6 @@ export default function SignagePage() {
         groupNumber: g,
         stands,
         totalPlayers: allPlayersInGroup.length,
-        hasShooting: allPlayersInGroup.some(
-          (p) => p.progressStatus === 'SHOOTING',
-        ),
-        hasInStand: allPlayersInGroup.some(
-          (p) => p.progressStatus === 'IN_STAND',
-        ),
-        hasCalled: allPlayersInGroup.some((p) => p.progressStatus === 'CALLED'),
       });
     }
 
@@ -445,80 +451,86 @@ export default function SignagePage() {
       totalGroups: computedTotalGroups,
       totalStands: maxStandFound,
     };
-  }, [participants, activePeriod]);
+  }, [participants, matchState.currentRound]);
 
-  // 「行射中」「控え待機中」「招集中」の3組を解決
-  const { shootingGroup, standbyGroup, callingGroup, upcomingGroups } =
-    useMemo(() => {
-      const byGroupNumber = new Map<number, GroupBlock>();
-      groupBlocks.forEach((b) => byGroupNumber.set(b.groupNumber, b));
+  // MatchControlPanel の順送り招集ルールに完全一致させて 3ステータス＋後続予定組を算出
+  // - 招集中 (N)           : activeCallGroup
+  // - 控え待機中 (N-2, N-1): standbyStandGroups（最大2組）
+  // - 行射中 (N-3)         : shootingStandGroup
+  // - 未招集・全解除・別ステージ招集中: 3カードすべて該当なし（待機表示）、下段に第1組から予定表示
+  const {
+    isCallActiveInCurrentRound,
+    shootingEntry,
+    standbyEntries,
+    callingEntry,
+    upcomingGroups,
+  } = useMemo(() => {
+    const byGroupNumber = new Map<number, GroupBlock>();
+    groupBlocks.forEach((b) => byGroupNumber.set(b.groupNumber, b));
 
-      // 1. 行射中組: SHOOTING → IN_STAND → matchState.currentStandGroup
-      const shootingFromStatus =
-        groupBlocks.find((b) => b.hasShooting) ||
-        groupBlocks.find((b) => b.hasInStand) ||
-        null;
+    const calledGroup = matchState.activeCallGroup;
+    const isActive =
+      calledGroup !== null &&
+      calledGroup >= 1 &&
+      matchState.activeCallRound === matchState.currentRound;
 
-      const resolvedShootingNum =
-        shootingFromStatus?.groupNumber ?? matchState.currentStandGroup;
-      const resolvedShooting = byGroupNumber.get(resolvedShootingNum) || null;
-
-      // 2. 控え待機中組: 行射中と別で IN_STAND の組、なければ行射中 + 1
-      const standbyFromStatus =
-        groupBlocks.find(
-          (b) => b.hasInStand && b.groupNumber !== resolvedShootingNum,
-        ) || null;
-      const resolvedStandbyNum =
-        standbyFromStatus?.groupNumber ?? resolvedShootingNum + 1;
-      const resolvedStandby = byGroupNumber.get(resolvedStandbyNum) || null;
-
-      // 3. 招集中組: CALLED の組 → matchState.callingGroup → 控え待機中 + 1
-      const calledFromStatus =
-        groupBlocks.find(
-          (b) =>
-            b.hasCalled &&
-            b.groupNumber !== resolvedShootingNum &&
-            b.groupNumber !== resolvedStandbyNum,
-        ) || null;
-
-      const resolvedCallingNum =
-        calledFromStatus?.groupNumber ??
-        (matchState.callingGroup &&
-        matchState.callingGroup !== resolvedShootingNum &&
-        matchState.callingGroup !== resolvedStandbyNum
-          ? matchState.callingGroup
-          : resolvedStandbyNum + 1);
-
-      const resolvedCalling = byGroupNumber.get(resolvedCallingNum) || null;
-
-      const highlightedSet = new Set<number>([
-        resolvedShootingNum,
-        resolvedStandbyNum,
-        resolvedCallingNum,
-      ]);
-
-      const rest = groupBlocks.filter(
-        (b) =>
-          !highlightedSet.has(b.groupNumber) &&
-          b.groupNumber > resolvedShootingNum,
-      );
-
+    if (!isActive || calledGroup === null) {
       return {
-        shootingGroup: {
-          groupNumber: resolvedShootingNum,
-          block: resolvedShooting,
-        },
-        standbyGroup: {
-          groupNumber: resolvedStandbyNum,
-          block: resolvedStandby,
-        },
-        callingGroup: {
-          groupNumber: resolvedCallingNum,
-          block: resolvedCalling,
-        },
-        upcomingGroups: rest.slice(0, 6),
+        isCallActiveInCurrentRound: false,
+        shootingEntry: null,
+        standbyEntries: [] as Array<{
+          groupNumber: number;
+          block: GroupBlock | null;
+        }>,
+        callingEntry: null,
+        upcomingGroups: groupBlocks.slice(0, 6),
       };
-    }, [groupBlocks, matchState.currentStandGroup, matchState.callingGroup]);
+    }
+
+    const derivedShootingNum =
+      matchState.shootingStandGroup ??
+      (calledGroup - 3 >= 1 ? calledGroup - 3 : null);
+
+    const derivedStandbyNums =
+      matchState.standbyStandGroups.length > 0
+        ? matchState.standbyStandGroups
+        : [calledGroup - 2, calledGroup - 1].filter((g) => g >= 1);
+
+    const resolvedShooting =
+      derivedShootingNum !== null
+        ? {
+            groupNumber: derivedShootingNum,
+            block: byGroupNumber.get(derivedShootingNum) || null,
+          }
+        : null;
+
+    const resolvedStandby = derivedStandbyNums.map((gNum) => ({
+      groupNumber: gNum,
+      block: byGroupNumber.get(gNum) || null,
+    }));
+
+    const resolvedCalling = {
+      groupNumber: calledGroup,
+      block: byGroupNumber.get(calledGroup) || null,
+    };
+
+    const rest = groupBlocks.filter((b) => b.groupNumber > calledGroup);
+
+    return {
+      isCallActiveInCurrentRound: true,
+      shootingEntry: resolvedShooting,
+      standbyEntries: resolvedStandby,
+      callingEntry: resolvedCalling,
+      upcomingGroups: rest.slice(0, 6),
+    };
+  }, [
+    groupBlocks,
+    matchState.activeCallGroup,
+    matchState.activeCallRound,
+    matchState.currentRound,
+    matchState.shootingStandGroup,
+    matchState.standbyStandGroups,
+  ]);
 
   const handleToggleFullscreen = useCallback(async () => {
     try {
@@ -532,12 +544,7 @@ export default function SignagePage() {
     }
   }, []);
 
-  const periodHeading =
-    activePeriod === 'morning'
-      ? '午前の部（第1立・一手）'
-      : matchState.currentRound === 3
-        ? '午後の部（第3立・四矢）'
-        : '午後の部（第2・3立）';
+  const stageHeading = getStageHeading(matchState.currentRound);
 
   return (
     <main className="min-h-screen w-full bg-slate-950 text-white p-4 md:p-6 lg:p-8 flex flex-col gap-5 select-none">
@@ -550,12 +557,12 @@ export default function SignagePage() {
               会場進行サイネージ
             </span>
             <span className="inline-flex items-center gap-1.5 bg-slate-800 border border-slate-700 text-slate-200 text-xs font-bold px-3 py-1 rounded-full">
-              {activePeriod === 'morning' ? (
+              {isMorning ? (
                 <Sun className="w-3.5 h-3.5 text-amber-400" />
               ) : (
                 <Moon className="w-3.5 h-3.5 text-sky-400" />
               )}
-              {periodHeading}
+              {stageHeading}
             </span>
             <span className="text-xs font-mono text-slate-400">
               全 {totalGroups} 組 / {totalStands} 立（登録 {participants.length}{' '}
@@ -632,24 +639,32 @@ export default function SignagePage() {
         </div>
       )}
 
-      {/* メイン3カード：行射中 / 控え待機中 / 招集中 */}
+      {/* メイン3カード：行射中 (N-3) / 控え待機中 (N-2・N-1 最大2組) / 招集中 (N) */}
       <section className="grid grid-cols-1 xl:grid-cols-3 gap-5 flex-1">
         {/* 1. 行射中 */}
         <StageStatusCard
           badgeText="現在 行射中"
           subText="射場にて行射中"
-          groupNumber={shootingGroup.groupNumber}
-          block={shootingGroup.block}
+          entries={shootingEntry ? [shootingEntry] : []}
+          emptyText={
+            isCallActiveInCurrentRound
+              ? '現在、行射中の組はありません'
+              : '招集開始をお待ちください'
+          }
           accent="emerald"
           icon={<Target className="w-5 h-5" />}
         />
 
-        {/* 2. 控え待機中 */}
+        {/* 2. 控え待機中（最大2組同時表示） */}
         <StageStatusCard
           badgeText="控え待機中"
-          subText="射場控えにて待機"
-          groupNumber={standbyGroup.groupNumber}
-          block={standbyGroup.block}
+          subText="射場控席にて待機（最大2組）"
+          entries={standbyEntries}
+          emptyText={
+            isCallActiveInCurrentRound
+              ? '現在、控え待機中の組はありません'
+              : '招集開始をお待ちください'
+          }
           accent="sky"
           icon={<Users className="w-5 h-5" />}
         />
@@ -658,11 +673,11 @@ export default function SignagePage() {
         <StageStatusCard
           badgeText="招集中"
           subText="招集場所へお集まりください"
-          groupNumber={callingGroup.groupNumber}
-          block={callingGroup.block}
+          entries={callingEntry ? [callingEntry] : []}
+          emptyText="現在、招集中の組はありません"
           accent="amber"
           icon={<BellRing className="w-5 h-5" />}
-          highlightPulse
+          highlightPulse={Boolean(callingEntry)}
         />
       </section>
 
@@ -671,16 +686,20 @@ export default function SignagePage() {
         <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
           <h2 className="text-sm sm:text-base font-black text-slate-200 flex items-center gap-2">
             <Users className="w-4 h-4 text-amber-400" />
-            後続の予定組（招集前待機）
+            {isCallActiveInCurrentRound
+              ? '後続の予定組（招集前待機）'
+              : '進行予定組一覧（未招集）'}
           </h2>
           <span className="text-xs text-slate-400 font-medium">
-            2立＝1組単位で招集を行います
+            2立＝1組単位で順送り招集を行います
           </span>
         </div>
 
         {upcomingGroups.length === 0 ? (
           <p className="text-sm text-slate-400 py-4 text-center font-medium">
-            後続の待機組はありません。
+            {isCallActiveInCurrentRound
+              ? '後続の待機組はありません。'
+              : 'このステージに割り当てられた組はありません。'}
           </p>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -706,21 +725,28 @@ export default function SignagePage() {
                       <span className="font-mono font-black text-amber-300 shrink-0">
                         第{stand.standNumber}立
                       </span>
-                      {stand.players.map(({ order, participant }) => (
-                        <span
-                          key={participant.id}
-                          className={`inline-flex items-center gap-1 ${
-                            participant.checkInStatus === 'ABSENT'
-                              ? 'line-through text-slate-500'
-                              : 'text-slate-200'
-                          }`}
-                        >
-                          <span className="text-[10px] text-slate-400">
-                            {order}.
+                      {stand.players.map(({ order, participant }) => {
+                        const isInactive =
+                          participant.checkInStatus === 'ABSENT' ||
+                          participant.qualificationStatus === 'WITHDRAWN';
+                        return (
+                          <span
+                            key={participant.id}
+                            className={`inline-flex items-center gap-1 ${
+                              isInactive
+                                ? 'line-through text-slate-500'
+                                : 'text-slate-200'
+                            }`}
+                          >
+                            <span className="text-[10px] text-slate-400">
+                              {order}.
+                            </span>
+                            <span className="font-bold">
+                              {participant.name}
+                            </span>
                           </span>
-                          <span className="font-bold">{participant.name}</span>
-                        </span>
-                      ))}
+                        );
+                      })}
                     </div>
                   ))}
                 </div>
@@ -733,11 +759,16 @@ export default function SignagePage() {
   );
 }
 
+interface StageStatusEntry {
+  groupNumber: number;
+  block: GroupBlock | null;
+}
+
 interface StageStatusCardProps {
   badgeText: string;
   subText: string;
-  groupNumber: number;
-  block: GroupBlock | null;
+  entries: StageStatusEntry[];
+  emptyText: string;
   accent: 'emerald' | 'sky' | 'amber';
   icon: React.ReactNode;
   highlightPulse?: boolean;
@@ -746,8 +777,8 @@ interface StageStatusCardProps {
 function StageStatusCard({
   badgeText,
   subText,
-  groupNumber,
-  block,
+  entries,
+  emptyText,
   accent,
   icon,
   highlightPulse = false,
@@ -759,6 +790,8 @@ function StageStatusCard({
       badge: 'bg-emerald-500 text-slate-950',
       groupNum: 'text-emerald-300',
       standTag: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+      subGroupHeader:
+        'bg-emerald-950/50 border-emerald-700/60 text-emerald-200',
     },
     sky: {
       border: 'border-sky-500/70',
@@ -766,6 +799,7 @@ function StageStatusCard({
       badge: 'bg-sky-400 text-slate-950',
       groupNum: 'text-sky-300',
       standTag: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+      subGroupHeader: 'bg-sky-950/50 border-sky-700/60 text-sky-200',
     },
     amber: {
       border: 'border-amber-400',
@@ -773,16 +807,33 @@ function StageStatusCard({
       badge: 'bg-amber-400 text-slate-950',
       groupNum: 'text-amber-300',
       standTag: 'bg-amber-400/20 text-amber-300 border-amber-400/40',
+      subGroupHeader: 'bg-amber-950/50 border-amber-700/60 text-amber-200',
     },
   }[accent];
 
+  const isMultiGroup = entries.length > 1;
+  const headerGroupText =
+    entries.length === 0
+      ? '待機中'
+      : entries.map((e) => `第${e.groupNumber}組`).join('・');
+
+  const headerStandsText = entries
+    .flatMap((e) =>
+      e.block ? e.block.stands.map((s) => `第${s.standNumber}立`) : [],
+    )
+    .join('・');
+
   return (
     <div
-      className={`bg-slate-900 border-2 ${styles.border} rounded-2xl overflow-hidden flex flex-col shadow-xl`}
+      className={`bg-slate-900 border-2 ${
+        entries.length > 0 ? styles.border : 'border-slate-800'
+      } rounded-2xl overflow-hidden flex flex-col shadow-xl`}
     >
       {/* カード上部：ステータスと大型組番号 */}
       <div
-        className={`${styles.headerBg} px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3`}
+        className={`${
+          entries.length > 0 ? styles.headerBg : 'bg-slate-900/80'
+        } px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3`}
       >
         <div className="space-y-1">
           <span
@@ -798,71 +849,114 @@ function StageStatusCard({
 
         <div className="text-right">
           <div
-            className={`text-4xl sm:text-5xl font-black font-mono leading-none ${styles.groupNum}`}
+            className={`font-black font-mono leading-none ${
+              entries.length === 0
+                ? 'text-2xl text-slate-500'
+                : isMultiGroup
+                  ? `text-2xl sm:text-3xl ${styles.groupNum}`
+                  : `text-4xl sm:text-5xl ${styles.groupNum}`
+            }`}
           >
-            第{groupNumber}組
+            {headerGroupText}
           </div>
-          {block && (
+          {headerStandsText && (
             <div className="text-xs font-mono font-bold text-slate-300 mt-1">
-              {block.stands.map((s) => `第${s.standNumber}立`).join('・')}
+              {headerStandsText}
             </div>
           )}
         </div>
       </div>
 
-      {/* カード本文：立ごとの射位一覧 */}
+      {/* カード本文：組・立ごとの射位一覧（複数組時は組見出し付きで並列表示） */}
       <div className="p-4 space-y-3.5 flex-1">
-        {!block ? (
+        {entries.length === 0 ? (
           <div className="h-full min-h-[180px] flex items-center justify-center text-slate-500 text-sm font-bold">
-            該当する組の選手割り当てがありません
+            {emptyText}
           </div>
         ) : (
-          block.stands.map((stand) => (
-            <div
-              key={stand.standNumber}
-              className="bg-slate-950/90 border border-slate-800 rounded-xl p-3.5 space-y-2.5"
-            >
-              <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                <span
-                  className={`text-xs font-black font-mono px-2.5 py-0.5 rounded border ${styles.standTag}`}
+          entries.map((entry) => (
+            <div key={entry.groupNumber} className="space-y-2.5">
+              {isMultiGroup && (
+                <div
+                  className={`px-3 py-1 rounded-lg border text-xs font-mono font-black flex items-center justify-between ${styles.subGroupHeader}`}
                 >
-                  第 {stand.standNumber} 立
-                </span>
-                <span className="text-xs text-slate-400 font-mono">
-                  {stand.players.length} 名
-                </span>
-              </div>
+                  <span>第 {entry.groupNumber} 組</span>
+                  {entry.block && (
+                    <span>
+                      {entry.block.stands
+                        .map((s) => `第${s.standNumber}立`)
+                        .join('・')}
+                    </span>
+                  )}
+                </div>
+              )}
 
-              <div className="space-y-1.5">
-                {stand.players.map(({ order, participant }) => {
-                  const isAbsent = participant.checkInStatus === 'ABSENT';
-                  return (
-                    <div
-                      key={participant.id}
-                      className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ${
-                        isAbsent
-                          ? 'bg-slate-900/50 text-slate-500 line-through'
-                          : 'bg-slate-900 text-white'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="text-xs font-bold text-slate-400 w-10 shrink-0">
-                          {order} {ORDER_LABELS[order]}
-                        </span>
-                        <span className="font-mono text-xs font-black text-amber-300 w-12 shrink-0">
-                          No.{participant.bibNumber}
-                        </span>
-                        <span className="text-base sm:text-lg font-black truncate">
-                          {participant.name}
-                        </span>
-                      </div>
-                      <span className="text-xs text-slate-400 font-medium truncate max-w-[110px] shrink-0">
-                        {participant.organization || ''}
+              {!entry.block ? (
+                <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4 text-center text-slate-500 text-xs font-bold">
+                  第 {entry.groupNumber} 組の選手割り当てがありません
+                </div>
+              ) : (
+                entry.block.stands.map((stand) => (
+                  <div
+                    key={stand.standNumber}
+                    className={`bg-slate-950/90 border border-slate-800 rounded-xl space-y-2 ${
+                      isMultiGroup ? 'p-2.5' : 'p-3.5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
+                      <span
+                        className={`text-xs font-black font-mono px-2.5 py-0.5 rounded border ${styles.standTag}`}
+                      >
+                        第 {stand.standNumber} 立
+                      </span>
+                      <span className="text-xs text-slate-400 font-mono">
+                        {stand.players.length} 名
                       </span>
                     </div>
-                  );
-                })}
-              </div>
+
+                    <div className="space-y-1">
+                      {stand.players.map(({ order, participant }) => {
+                        const isInactive =
+                          participant.checkInStatus === 'ABSENT' ||
+                          participant.qualificationStatus === 'WITHDRAWN';
+                        return (
+                          <div
+                            key={participant.id}
+                            className={`flex items-center justify-between gap-2 px-2.5 rounded-lg ${
+                              isMultiGroup ? 'py-1' : 'py-1.5'
+                            } ${
+                              isInactive
+                                ? 'bg-slate-900/50 text-slate-500 line-through'
+                                : 'bg-slate-900 text-white'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="text-xs font-bold text-slate-400 w-10 shrink-0">
+                                {order} {ORDER_LABELS[order]}
+                              </span>
+                              <span className="font-mono text-xs font-black text-amber-300 w-12 shrink-0">
+                                No.{participant.bibNumber}
+                              </span>
+                              <span
+                                className={`font-black truncate ${
+                                  isMultiGroup
+                                    ? 'text-sm sm:text-base'
+                                    : 'text-base sm:text-lg'
+                                }`}
+                              >
+                                {participant.name}
+                              </span>
+                            </div>
+                            <span className="text-xs text-slate-400 font-medium truncate max-w-[110px] shrink-0">
+                              {participant.organization || ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           ))
         )}
