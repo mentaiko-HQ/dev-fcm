@@ -1,11 +1,11 @@
 /**
- * 【管理者向け本部運営統合ダッシュボード（5. 競技記録員用スコア入力コンソール /admin/input 独立対応版）】
+ * 【管理者向け本部運営統合ダッシュボード（5. 競技記録員用スコア入力コンソール /admin/input 独立 ＆ /signage 完全連動版）】
  * /admin パスに対応するページコンポーネント。
  *
  * 競技回次（ラウンド）呼称設計:
- * - 午前1回目: 「第1ステージ（午前・一手2射）」
- * - 午後1回目: 「第2ステージ（午後・一手2射）」
- * - 午後2回目: 「第3ステージ（午後・四矢4射）」
+ * - 午前1回目: 「第1ステージ（午前・一手2射）」 -> currentRound: 1
+ * - 午後1回目: 「第2ステージ（午後・一手2射）」 -> currentRound: 2
+ * - 午後2回目: 「第3ステージ（午後・四矢4射）」 -> currentRound: 3
  * ※5名1編成の行射枠を「立」、2つの立（10名）を「組」として完全分離。
  *
  * 役割:
@@ -13,7 +13,11 @@
  * 1. エントリー受付期間・状態管理 (EntryPeriodConfigPanel)
  * 2. 名簿取り込み / 立ちグループ編成 (CSVImportScheduleWizard)
  * 3. 表彰・成績サマリー (AwardSummaryCard)
- * 4. 本部進行管理 / 呼出通知トリガー (MatchControlPanel)
+ * 4. 本部進行管理 / 呼出通知トリガー (MatchControlPanel) ＆ 会場サイネージ（/signage）完全連動コントロール
+ *    - 投影状態ライブモニター（ステージ・行射中/控え/招集中組・テロップ有無）
+ *    - 進行ステージ切替（第1/第2/第3ステージ → Firestore matches.currentRound 更新）
+ *    - 緊急アナウンス（テロップ）配信・定型プリセット・ワンクリック解除（matches.signageAnnouncement 更新）
+ *    - /signage 別タブ起動ボタン ＆ 投影用URLコピーボタン
  * 5. 競技記録員用 スコア入力コンソール (/admin/input 独立ページへの専用遷移セクション)
  * 6. 競射判定 / 順位確定 (TieBreakerRankPanel)
  * 7. 参加者一覧 / 進行状況管理テーブル (ParticipantDataTable)
@@ -21,22 +25,21 @@
  * 8. データベース初期化・データリセット管理 (DataResetPanel)
  *
  * フールプルーフ設計（事故前・対人間）:
+ * - 午前（第1ステージ）⇔ 午後（第2・第3ステージ）をまたぐ切替時は確認ダイアログを表示し、会場表示の誤切替を防止。
+ * - テロップ配信中は常時バッジ点灯で消し忘れを防止し、ワンクリックで即時クリア可能。
  * - 競技記録員用スコア入力コンソールを /admin/input に分離し、記録スタッフが本部設定やデータリセットに誤って触れる事故を防止。
  * - 参加者データが0件（空配列）の場合はCSVエクスポートボタンを非活性化（disabled）し、空ファイルの出力を遮断。
- * - CSV出力時にダブルクォート、カンマ、改行を含む文字列をRFC 4180準拠でエスケープ。
- * - Excelでの直接オープン時に文字化けしないよう、UTF-8 BOM（\uFEFF）を自動付加。
- * - 各種サニタイズ関数により不正データの流入を遮断。
+ * - CSV出力時にダブルクォート、カンマ、改行を含む文字列をRFC 4180準拠でエスケープし、UTF-8 BOM（\uFEFF）を自動付加。
  *
  * フェイルセーフ設計（事故後・対故障）:
- * - CSV生成およびダウンロード実行時の例外をtry-catchで捕捉し、ブラウザクラッシュやUI膠着を防止。
- * - URL.createObjectURL で生成した一時リソースを即座に URL.revokeObjectURL で破棄し、メモリリークを抑止。
+ * - Firestore へのサイネージ制御書き込みには setDoc(..., { merge: true }) を採用し、ドキュメント未作成時でも安全に反映。
+ * - CSV生成・クリップボードコピー・Firestore更新時の例外をすべて try-catch で捕捉しUI膠着を防止。
  * - Firestore未接続時やデータ不在時は DEFAULT_TOURNAMENT_CONFIG へ安全にフォールバック。
- * - standGroup, standOrder が null の場合でも画面クラッシュを防止。
  */
 
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   collection,
@@ -44,6 +47,8 @@ import {
   query,
   doc,
   orderBy,
+  setDoc,
+  serverTimestamp,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
 import {
@@ -58,6 +63,7 @@ import {
   CheckInStatus,
   sanitizeStandOrder,
   sanitizeStandGroup,
+  calculateGroupFromStand,
 } from '@/types';
 import { ParticipantDataTable } from '@/components/admin/ParticipantDataTable';
 import { MatchControlPanel } from '@/components/admin/MatchControlPanel';
@@ -78,6 +84,15 @@ import {
   AlertCircle,
   Target,
   ExternalLink,
+  Monitor,
+  Copy,
+  Check,
+  Megaphone,
+  X,
+  Sun,
+  Moon,
+  Radio,
+  Loader2,
 } from 'lucide-react';
 import { AdminAuthStatusBadge } from '@/components/admin/AdminAuthStatusBadge';
 
@@ -88,6 +103,77 @@ const DEFAULT_TOURNAMENT_CONFIG: TournamentConfig = {
   venue: '福岡市総合体育館内 弓道場',
   totalStandGroups: 4,
 };
+
+const MAX_ANNOUNCEMENT_LENGTH = 100;
+const DEFAULT_SIGNAGE_URL = 'https://5th.mentaikotrophy-hq.com/signage';
+
+const ANNOUNCEMENT_PRESETS: Array<{ label: string; text: string }> = [
+  {
+    label: '昼休憩案内',
+    text: '現在、昼休憩中です。午後の部は 13:00 より開始します。',
+  },
+  {
+    label: '競技一時中断',
+    text: 'ただいま競技を一時中断しています。次の案内までお待ちください。',
+  },
+  {
+    label: '順位決定戦招集',
+    text: '順位決定戦（射詰・遠近競射）を行います。対象選手は招集所へお集まりください。',
+  },
+];
+
+const STAGE_OPTIONS: Array<{
+  round: StandRoundIndex;
+  shortLabel: string;
+  subLabel: string;
+  period: 'morning' | 'afternoon';
+}> = [
+  {
+    round: 1,
+    shortLabel: '第1ステージ',
+    subLabel: '午前・一手(2射)',
+    period: 'morning',
+  },
+  {
+    round: 2,
+    shortLabel: '第2ステージ',
+    subLabel: '午後・一手(2射)',
+    period: 'afternoon',
+  },
+  {
+    round: 3,
+    shortLabel: '第3ステージ',
+    subLabel: '午後・四矢(4射)',
+    period: 'afternoon',
+  },
+];
+
+interface SignageControlState {
+  currentRound: StandRoundIndex;
+  currentStandGroup: number;
+  callingGroup: number | null;
+  announcement: string;
+}
+
+const DEFAULT_SIGNAGE_STATE: SignageControlState = {
+  currentRound: 1,
+  currentStandGroup: 1,
+  callingGroup: null,
+  announcement: '',
+};
+
+function parsePositiveInt(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 1) {
+    return Math.floor(val);
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return Math.floor(parsed);
+    }
+  }
+  return null;
+}
 
 function sanitizeShosa(val: unknown): ShosaType {
   if (val === '襷掛け') return '襷掛け';
@@ -162,8 +248,22 @@ export default function AdminConsolePage() {
   const [tournamentConfig, setTournamentConfig] = useState<TournamentConfig>(
     DEFAULT_TOURNAMENT_CONFIG,
   );
+  const [signageState, setSignageState] = useState<SignageControlState>(
+    DEFAULT_SIGNAGE_STATE,
+  );
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [exportError, setExportError] = useState<string | null>(null);
+
+  // サイネージ操作用UI状態
+  const [announcementInput, setAnnouncementInput] = useState<string>('');
+  const [isUpdatingRound, setIsUpdatingRound] = useState<boolean>(false);
+  const [isUpdatingAnnouncement, setIsUpdatingAnnouncement] =
+    useState<boolean>(false);
+  const [signageNotice, setSignageNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [isUrlCopied, setIsUrlCopied] = useState<boolean>(false);
 
   useEffect(() => {
     if (!isFirebaseConfigured || !isFirestoreAvailable(db)) return;
@@ -173,7 +273,7 @@ export default function AdminConsolePage() {
       matchDocRef,
       (snap) => {
         if (snap.exists()) {
-          const data = snap.data();
+          const data = snap.data() as Record<string, unknown>;
           setTournamentConfig((prev: TournamentConfig) => ({
             ...prev,
             title: typeof data.title === 'string' ? data.title : prev.title,
@@ -181,6 +281,26 @@ export default function AdminConsolePage() {
               typeof data.totalStandGroups === 'number'
                 ? data.totalStandGroups
                 : prev.totalStandGroups,
+          }));
+
+          const rawRound = parsePositiveInt(data.currentRound);
+          const safeRound: StandRoundIndex =
+            rawRound === 1 || rawRound === 2 || rawRound === 3 ? rawRound : 1;
+
+          const resolvedAnnouncement =
+            typeof data.signageAnnouncement === 'string'
+              ? data.signageAnnouncement.trim()
+              : typeof data.announcement === 'string'
+                ? data.announcement.trim()
+                : '';
+
+          setSignageState((prev) => ({
+            currentRound: safeRound,
+            currentStandGroup:
+              parsePositiveInt(data.currentStandGroup) ??
+              prev.currentStandGroup,
+            callingGroup: parsePositiveInt(data.callingGroup),
+            announcement: resolvedAnnouncement,
           }));
         }
       },
@@ -330,6 +450,288 @@ export default function AdminConsolePage() {
   }, [tournamentConfig.matchId]);
 
   /**
+   * /signage と同一アルゴリズムで現在の「行射中」「控え待機中」「招集中」の組番号を算出
+   */
+  const signageLiveSummary = useMemo(() => {
+    const roundKey: StandRoundIndex =
+      signageState.currentRound === 1 ? 1 : 2;
+    const statusByGroup = new Map<
+      number,
+      { hasShooting: boolean; hasInStand: boolean; hasCalled: boolean }
+    >();
+
+    participants.forEach((p) => {
+      const assign = p.standAssignments[roundKey];
+      if (!assign || assign.standGroup === null || assign.standOrder === null) {
+        return;
+      }
+      const groupNum = calculateGroupFromStand(assign.standGroup);
+      const current = statusByGroup.get(groupNum) || {
+        hasShooting: false,
+        hasInStand: false,
+        hasCalled: false,
+      };
+      if (p.progressStatus === 'SHOOTING') current.hasShooting = true;
+      if (p.progressStatus === 'IN_STAND') current.hasInStand = true;
+      if (p.progressStatus === 'CALLED') current.hasCalled = true;
+      statusByGroup.set(groupNum, current);
+    });
+
+    const sortedGroups = Array.from(statusByGroup.entries()).sort(
+      (a, b) => a[0] - b[0],
+    );
+
+    const shootingFromStatus =
+      sortedGroups.find(([, s]) => s.hasShooting)?.[0] ??
+      sortedGroups.find(([, s]) => s.hasInStand)?.[0] ??
+      null;
+    const shootingGroupNum =
+      shootingFromStatus ?? signageState.currentStandGroup;
+
+    const standbyFromStatus =
+      sortedGroups.find(
+        ([g, s]) => s.hasInStand && g !== shootingGroupNum,
+      )?.[0] ?? null;
+    const standbyGroupNum = standbyFromStatus ?? shootingGroupNum + 1;
+
+    const calledFromStatus =
+      sortedGroups.find(
+        ([g, s]) =>
+          s.hasCalled && g !== shootingGroupNum && g !== standbyGroupNum,
+      )?.[0] ?? null;
+    const callingGroupNum =
+      calledFromStatus ??
+      (signageState.callingGroup &&
+      signageState.callingGroup !== shootingGroupNum &&
+      signageState.callingGroup !== standbyGroupNum
+        ? signageState.callingGroup
+        : standbyGroupNum + 1);
+
+    return {
+      shootingGroupNum,
+      standbyGroupNum,
+      callingGroupNum,
+    };
+  }, [participants, signageState]);
+
+  /**
+   * サイネージを別タブで開く
+   */
+  const handleOpenSignage = useCallback(() => {
+    window.open('/signage', '_blank', 'noopener,noreferrer');
+  }, []);
+
+  /**
+   * 投影端末向け /signage URL をクリップボードへコピー
+   */
+  const handleCopySignageUrl = useCallback(async () => {
+    setSignageNotice(null);
+    const url =
+      typeof window !== 'undefined' && window.location?.origin
+        ? `${window.location.origin}/signage`
+        : DEFAULT_SIGNAGE_URL;
+
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const tempInput = document.createElement('input');
+        tempInput.value = url;
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        document.execCommand('copy');
+        document.body.removeChild(tempInput);
+      }
+      setIsUrlCopied(true);
+      setSignageNotice({
+        type: 'success',
+        message: `サイネージURL（${url}）をコピーしました。`,
+      });
+      window.setTimeout(() => setIsUrlCopied(false), 2500);
+    } catch (err) {
+      console.error('【サイネージURLコピー失敗】:', err);
+      setSignageNotice({
+        type: 'error',
+        message: `URLの自動コピーに失敗しました。手動で ${url} を共有してください。`,
+      });
+    }
+  }, []);
+
+  /**
+   * 進行ステージ切替（matches.currentRound を更新し /signage へ即時反映）
+   */
+  const handleChangeRound = useCallback(
+    async (nextRound: StandRoundIndex) => {
+      if (isUpdatingRound || nextRound === signageState.currentRound) return;
+
+      const currentIsMorning = signageState.currentRound === 1;
+      const nextIsMorning = nextRound === 1;
+      if (currentIsMorning !== nextIsMorning) {
+        const nextLabel = nextIsMorning
+          ? '午前の部（第1ステージ）'
+          : nextRound === 2
+            ? '午後の部（第2ステージ・一手）'
+            : '午後の部（第3ステージ・四矢）';
+        const confirmed = window.confirm(
+          `会場サイネージの表示区分を「${nextLabel}」へ切り替えます。\n立順の参照元が午前／午後で切り替わります。よろしいですか？`,
+        );
+        if (!confirmed) return;
+      }
+
+      if (!isFirebaseConfigured || !isFirestoreAvailable(db)) {
+        setSignageNotice({
+          type: 'error',
+          message: 'Firebase 未接続のためステージ切替を保存できません。',
+        });
+        return;
+      }
+
+      setIsUpdatingRound(true);
+      setSignageNotice(null);
+
+      try {
+        const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+        await setDoc(
+          matchDocRef,
+          {
+            currentRound: nextRound,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        const targetOption = STAGE_OPTIONS.find((o) => o.round === nextRound);
+        setSignageNotice({
+          type: 'success',
+          message: `会場サイネージを「${targetOption?.shortLabel ?? `第${nextRound}ステージ`}（${targetOption?.subLabel ?? ''}）」へ切り替えました。`,
+        });
+      } catch (err: unknown) {
+        console.error('【ステージ切替エラー】:', err);
+        setSignageNotice({
+          type: 'error',
+          message:
+            err instanceof Error
+              ? `ステージ切替の保存に失敗しました: ${err.message}`
+              : 'ステージ切替の保存中にエラーが発生しました。',
+        });
+      } finally {
+        setIsUpdatingRound(false);
+      }
+    },
+    [isUpdatingRound, signageState.currentRound, tournamentConfig.matchId],
+  );
+
+  /**
+   * 緊急アナウンス（テロップ）配信
+   */
+  const handlePublishAnnouncement = useCallback(async () => {
+    if (isUpdatingAnnouncement) return;
+    const trimmed = announcementInput.trim();
+    if (!trimmed) {
+      setSignageNotice({
+        type: 'error',
+        message: '配信するアナウンス本文を入力してください。',
+      });
+      return;
+    }
+    if (trimmed.length > MAX_ANNOUNCEMENT_LENGTH) {
+      setSignageNotice({
+        type: 'error',
+        message: `アナウンスは ${MAX_ANNOUNCEMENT_LENGTH} 文字以内で入力してください。`,
+      });
+      return;
+    }
+    if (!isFirebaseConfigured || !isFirestoreAvailable(db)) {
+      setSignageNotice({
+        type: 'error',
+        message: 'Firebase 未接続のためアナウンスを配信できません。',
+      });
+      return;
+    }
+
+    setIsUpdatingAnnouncement(true);
+    setSignageNotice(null);
+
+    try {
+      const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+      await setDoc(
+        matchDocRef,
+        {
+          signageAnnouncement: trimmed,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      setSignageNotice({
+        type: 'success',
+        message: '会場サイネージへ緊急アナウンスを配信しました。',
+      });
+    } catch (err: unknown) {
+      console.error('【サイネージアナウンス配信エラー】:', err);
+      setSignageNotice({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? `アナウンス配信に失敗しました: ${err.message}`
+            : 'アナウンス配信中にエラーが発生しました。',
+      });
+    } finally {
+      setIsUpdatingAnnouncement(false);
+    }
+  }, [
+    isUpdatingAnnouncement,
+    announcementInput,
+    tournamentConfig.matchId,
+  ]);
+
+  /**
+   * 緊急アナウンス（テロップ）クリア
+   */
+  const handleClearAnnouncement = useCallback(async () => {
+    if (isUpdatingAnnouncement) return;
+    if (!isFirebaseConfigured || !isFirestoreAvailable(db)) {
+      setSignageNotice({
+        type: 'error',
+        message: 'Firebase 未接続のためアナウンスを解除できません。',
+      });
+      return;
+    }
+
+    setIsUpdatingAnnouncement(true);
+    setSignageNotice(null);
+
+    try {
+      const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+      await setDoc(
+        matchDocRef,
+        {
+          signageAnnouncement: '',
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+
+      setAnnouncementInput('');
+      setSignageNotice({
+        type: 'success',
+        message: '会場サイネージのアナウンス表示をクリアしました。',
+      });
+    } catch (err: unknown) {
+      console.error('【サイネージアナウンス解除エラー】:', err);
+      setSignageNotice({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? `アナウンス解除に失敗しました: ${err.message}`
+            : 'アナウンス解除中にエラーが発生しました。',
+      });
+    } finally {
+      setIsUpdatingAnnouncement(false);
+    }
+  }, [isUpdatingAnnouncement, tournamentConfig.matchId]);
+
+  /**
    * 【CSVエクスポートハンドラー】
    * UTF-8 BOM付きCSVファイルを生成しブラウザ経由でダウンロード。
    * 回次表記を「第1ステージ」「第2ステージ」「第3ステージ」へ更新。
@@ -468,11 +870,15 @@ export default function AdminConsolePage() {
     (p) => p.checkInStatus === 'CHECKED_IN',
   ).length;
 
+  const activeStageMeta =
+    STAGE_OPTIONS.find((s) => s.round === signageState.currentRound) ??
+    STAGE_OPTIONS[0];
+
   return (
     <div className="w-full min-h-screen bg-[#F8FAFC] text-slate-900 p-4 sm:p-6 lg:p-8 space-y-6">
       <header className="w-full bg-white border border-slate-200/80 rounded-2xl p-6 shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-bold bg-slate-900 text-white px-3 py-1 rounded-full flex items-center gap-1 shadow-2xs">
               <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />{' '}
               本部運営管理コンソール
@@ -500,6 +906,17 @@ export default function AdminConsolePage() {
           >
             <ArrowLeft className="w-3.5 h-3.5 mr-1" />
             選手用ポータル
+          </Button>
+
+          <Button
+            type="button"
+            onClick={handleOpenSignage}
+            className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs h-9 px-3.5 rounded-xl shadow-xs"
+            title="会場大型モニター用サイネージ（/signage）を別タブで開きます"
+          >
+            <Monitor className="w-3.5 h-3.5 mr-1 text-amber-300" />
+            会場サイネージ
+            <ExternalLink className="w-3 h-3 ml-1" />
           </Button>
 
           <Button
@@ -563,10 +980,270 @@ export default function AdminConsolePage() {
         <AwardSummaryCard participants={participants} />
       </section>
 
-      <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
-        <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-          4. 本部進行管理 / 呼出通知トリガー (FCM連動)
-        </h2>
+      {/* 4. 本部進行管理 / 呼出通知トリガー ＆ 会場サイネージ完全連動パネル */}
+      <section className="w-full flex flex-col gap-4 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+            <Radio className="w-4 h-4 text-indigo-600" />
+            4. 本部進行管理 / 呼出通知トリガー (FCM ＆ 会場サイネージ連動)
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleCopySignageUrl}
+              className="text-[11px] h-8 border-slate-300 text-slate-700 bg-white hover:bg-slate-50 font-bold"
+            >
+              {isUrlCopied ? (
+                <>
+                  <Check className="w-3.5 h-3.5 mr-1 text-emerald-600" />
+                  コピー済
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 mr-1 text-slate-500" />
+                  投影URLコピー
+                </>
+              )}
+            </Button>
+
+            <Button
+              type="button"
+              size="sm"
+              onClick={handleOpenSignage}
+              className="text-[11px] h-8 bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+            >
+              <Monitor className="w-3.5 h-3.5 mr-1 text-amber-300" />
+              サイネージを別タブで開く
+              <ExternalLink className="w-3 h-3 ml-1" />
+            </Button>
+          </div>
+        </div>
+
+        {/* 会場サイネージ連携コントロールボックス */}
+        <div className="w-full bg-slate-900 text-white rounded-xl p-4 sm:p-5 space-y-4 border border-slate-800">
+          {/* 投影状態ライブモニター（サマリー帯） */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1 bg-amber-400 text-slate-950 font-black px-2.5 py-0.5 rounded-full">
+                <Monitor className="w-3 h-3" />
+                サイネージ投影中
+              </span>
+              <span className="inline-flex items-center gap-1 bg-slate-800 border border-slate-700 text-slate-100 font-bold px-2.5 py-0.5 rounded-md">
+                {activeStageMeta.period === 'morning' ? (
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                ) : (
+                  <Moon className="w-3.5 h-3.5 text-sky-400" />
+                )}
+                {activeStageMeta.shortLabel}（{activeStageMeta.subLabel}）
+              </span>
+              <span className="font-mono text-emerald-300 bg-emerald-950/70 border border-emerald-800 px-2 py-0.5 rounded-md font-bold">
+                行射中: 第{signageLiveSummary.shootingGroupNum}組
+              </span>
+              <span className="font-mono text-sky-300 bg-sky-950/70 border border-sky-800 px-2 py-0.5 rounded-md font-bold">
+                控え: 第{signageLiveSummary.standbyGroupNum}組
+              </span>
+              <span className="font-mono text-amber-300 bg-amber-950/70 border border-amber-800 px-2 py-0.5 rounded-md font-bold">
+                招集中: 第{signageLiveSummary.callingGroupNum}組
+              </span>
+            </div>
+
+            {signageState.announcement ? (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-black bg-amber-400/20 text-amber-300 border border-amber-400/60 px-2.5 py-1 rounded-full animate-pulse">
+                <Megaphone className="w-3.5 h-3.5" />
+                テロップ配信中
+              </span>
+            ) : (
+              <span className="text-[11px] font-semibold text-slate-400">
+                テロップ: なし
+              </span>
+            )}
+          </div>
+
+          {/* 1. 進行ステージ切替（午前・午後 currentRound 切替） */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-slate-200">
+                進行ステージ切替（サイネージの午前・午後表示を即時切替）
+              </p>
+              {isUpdatingRound && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-bold">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  反映中...
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {STAGE_OPTIONS.map((opt) => {
+                const isActive = signageState.currentRound === opt.round;
+                return (
+                  <button
+                    key={opt.round}
+                    type="button"
+                    disabled={isUpdatingRound}
+                    onClick={() => void handleChangeRound(opt.round)}
+                    className={`px-3.5 py-2.5 rounded-lg border text-left transition-all flex items-center justify-between gap-2 disabled:opacity-50 ${
+                      isActive
+                        ? opt.period === 'morning'
+                          ? 'bg-amber-400 border-amber-300 text-slate-950 shadow-sm'
+                          : 'bg-sky-400 border-sky-300 text-slate-950 shadow-sm'
+                        : 'bg-slate-950/70 border-slate-700 text-slate-300 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-black flex items-center gap-1.5">
+                        {opt.period === 'morning' ? (
+                          <Sun className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <Moon className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span>{opt.shortLabel}</span>
+                      </div>
+                      <div
+                        className={`text-[11px] font-semibold mt-0.5 ${
+                          isActive ? 'text-slate-900' : 'text-slate-400'
+                        }`}
+                      >
+                        {opt.subLabel}
+                      </div>
+                    </div>
+                    {isActive && (
+                      <span className="text-[10px] font-black bg-slate-950 text-white px-2 py-0.5 rounded-full shrink-0">
+                        投影中
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 2. 緊急アナウンス（テロップ）配信・解除 */}
+          <div className="space-y-2.5 pt-3 border-t border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                <Megaphone className="w-3.5 h-3.5 text-amber-400" />
+                サイネージ緊急アナウンス（テロップ配信）
+              </p>
+              <span className="text-[11px] font-mono text-slate-400">
+                {announcementInput.length} / {MAX_ANNOUNCEMENT_LENGTH} 文字
+              </span>
+            </div>
+
+            {signageState.announcement && (
+              <div className="bg-amber-500/15 border border-amber-400/60 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="text-amber-200 font-bold break-words">
+                  <span className="text-[10px] font-black bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded mr-2">
+                    現在表示中
+                  </span>
+                  {signageState.announcement}
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isUpdatingAnnouncement}
+                  onClick={() => void handleClearAnnouncement()}
+                  className="h-7 px-2.5 text-[11px] bg-red-600 hover:bg-red-700 text-white font-bold shrink-0"
+                >
+                  <X className="w-3.5 h-3.5 mr-1" />
+                  表示をクリア
+                </Button>
+              </div>
+            )}
+
+            {/* 定型プリセット */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-400 font-semibold mr-1">
+                定型文:
+              </span>
+              {ANNOUNCEMENT_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={isUpdatingAnnouncement}
+                  onClick={() => {
+                    setAnnouncementInput(preset.text);
+                    setSignageNotice(null);
+                  }}
+                  className="text-[11px] font-bold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-2.5 py-1 rounded-md transition-colors disabled:opacity-50"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {/* 自由入力＋配信・解除ボタン */}
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                maxLength={MAX_ANNOUNCEMENT_LENGTH}
+                value={announcementInput}
+                disabled={isUpdatingAnnouncement}
+                onChange={(e) => {
+                  setAnnouncementInput(e.target.value);
+                  if (signageNotice) setSignageNotice(null);
+                }}
+                placeholder="例: 現在、昼休憩中です。午後の部は 13:00 より開始します。"
+                className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400 disabled:opacity-50"
+              />
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  type="button"
+                  disabled={
+                    isUpdatingAnnouncement ||
+                    announcementInput.trim().length === 0
+                  }
+                  onClick={() => void handlePublishAnnouncement()}
+                  className="h-9 px-4 bg-amber-400 hover:bg-amber-500 text-slate-950 font-black text-xs disabled:opacity-40"
+                >
+                  {isUpdatingAnnouncement ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+                  ) : (
+                    <Megaphone className="w-3.5 h-3.5 mr-1" />
+                  )}
+                  サイネージへ配信
+                </Button>
+
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={
+                    isUpdatingAnnouncement ||
+                    (!signageState.announcement &&
+                      announcementInput.trim().length === 0)
+                  }
+                  onClick={() => void handleClearAnnouncement()}
+                  className="h-9 px-3 bg-slate-800 hover:bg-slate-700 border-slate-600 text-slate-100 font-bold text-xs disabled:opacity-40"
+                >
+                  <X className="w-3.5 h-3.5 mr-1" />
+                  解除
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          {/* 操作フィードバック */}
+          {signageNotice && (
+            <div
+              className={`rounded-lg px-3 py-2 text-xs font-bold flex items-center gap-1.5 ${
+                signageNotice.type === 'success'
+                  ? 'bg-emerald-950/80 border border-emerald-700 text-emerald-300'
+                  : 'bg-red-950/80 border border-red-700 text-red-300'
+              }`}
+            >
+              {signageNotice.type === 'success' ? (
+                <Check className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>{signageNotice.message}</span>
+            </div>
+          )}
+        </div>
+
+        {/* 既存の本部進行管理 / FCM呼出通知パネル */}
         <MatchControlPanel matchId={tournamentConfig.matchId} />
       </section>
 
