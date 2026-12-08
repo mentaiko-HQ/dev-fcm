@@ -1,20 +1,22 @@
 /**
- * 【参加者・観客向け リアルタイム成績速報＆立順閲覧ページ（選手カード枠線色連動 ＋ 招集解除時表記完全消去版）】
+ * 【参加者・観客向け リアルタイム成績速報＆立順閲覧ページ（空組・終盤送り・確定済みガード・招集解除時表記完全消去対応版）】
  * /results パスに対応するページコンポーネント。
  *
  * 役割:
  * 1. スマートフォン縦画面での閲覧に特化し、ステージ別表示・総合成績表示ともに横スクロール不要のカードレイアウトを採用。
  * 2. 本部進行管理（MatchControlPanel）とリアルタイム連動し、各選手のカード内にバッジを表示し、カード全体の枠線色も連動して強調:
- *    - 「招集中」     (第 N 組 / CALLED)      : アンバー色バッジ ＆ アンバー色枠線（パルス）
+ *    - 「招集中」     (第 N 組 / CALLED)        : アンバー色バッジ ＆ アンバー色枠線（パルス）
  *    - 「控え待機中」 (第 N-1, N-2 組 / IN_STAND): ブルー色バッジ ＆ ブルー色枠線
- *    - 「行射中」     (第 N-3 組 / SHOOTING)   : エメラルド色バッジ ＆ エメラルド色枠線
+ *    - 「行射中」     (第 N-3 組 / SHOOTING)     : エメラルド色バッジ ＆ エメラルド色枠線
+ *    - 「行射終了」   (第 N-4 組以下 / FINISHED) : スコア確定前の進行状況欄に「行射終了」を表示（「行射前」への逆戻りを防止）
  * 3. 本部で招集ボタンが解除された際（activeCallGroup === null）は、上記の進行状況バッジと色枠線を即座に消去し「行射前」の初期表示へ戻す。
  * 4. StandScoreContainer.tsx と同一の組・立構造ロジックを採用:
  *    - STANDS_PER_GROUP = 2, PLAYERS_PER_STAND = 5 (1組 = 2立 = 10名)
  *
  * フールプルーフ設計（事故前・対人間）:
- * - ステージ別タブでは、現在本部が招集操作を行っているステージと表示中タブが一致する場合に組連動ステータスを適用し、別ステージ閲覧時の誤認を防止。
- * - 既にそのステージのスコアが確定入力済みの選手、または棄権選手には進行バッジと連動枠線を適用しない制御。
+ * - 表示中ステージに選手が0名の空組カードは描画せず、0名空組・全員棄権組・全員スコア確定済み組のヘッダーには進行バッジを点灯させない。
+ * - ステージ別タブおよび総合成績タブの双方で、既に該当ステージのスコアが確定入力済みの選手、または棄権選手には進行バッジと連動枠線を適用しない制御。
+ * - ステージ別タブでは、現在本部が招集操作を行っているステージと表示中タブが一致する場合のみ組連動ステータスを適用し、別ステージ閲覧時の誤認を防止。
  *
  * フェイルセーフ設計（事故後・対故障）:
  * - matches ドキュメントの購読と entries コレクションの双方を安全に参照し、Firebase未初期化や通信切断時にクラッシュせず、エラーログ出力と再読み込みボタンを提供。
@@ -81,7 +83,7 @@ const PLAYERS_PER_GROUP = PLAYERS_PER_STAND * STANDS_PER_GROUP;
 
 type ResultTabKey = 1 | 2 | 3 | 'OVERALL';
 
-type ActiveLiveStatus = 'CALLED' | 'IN_STAND' | 'SHOOTING' | null;
+type ActiveLiveStatus = 'CALLED' | 'IN_STAND' | 'SHOOTING' | 'FINISHED' | null;
 
 interface MatchCallState {
   currentRound: StandRoundIndex;
@@ -135,9 +137,25 @@ function isStageConfirmed(arrows: (ArrowHit | null | undefined)[]): boolean {
   return arrows.some((hit) => hit === true || hit === false);
 }
 
+function getStageArrows(
+  participant: Participant,
+  round: StandRoundIndex,
+): (ArrowHit | null)[] {
+  if (round === 1) return participant.stand1_arrows;
+  if (round === 2) return participant.stand2_arrows;
+  return participant.stand3_arrows;
+}
+
+function isParticipantAbsent(participant: Participant): boolean {
+  return (
+    participant.checkInStatus === 'ABSENT' ||
+    participant.qualificationStatus === 'WITHDRAWN'
+  );
+}
+
 /**
- * 招集中の組番号 (activeCallGroup = N) と対象組番号 (groupNumber) から
- * 「招集中 (N)」「控え待機中 (N-1, N-2)」「行射中 (N-3)」を判定する。
+ * 招集ステップ番号 (activeCallGroup = N) と対象組番号 (groupNumber) から
+ * 「招集中 (N)」「控え待機中 (N-1, N-2)」「行射中 (N-3)」「行射終了 (N-4以下)」を判定する。
  * 招集解除時（activeCallGroup === null）は必ず null を返す。
  */
 function evaluateGroupLiveStatus(
@@ -149,6 +167,7 @@ function evaluateGroupLiveStatus(
   if (diff === 0) return 'CALLED';
   if (diff === 1 || diff === 2) return 'IN_STAND';
   if (diff === 3) return 'SHOOTING';
+  if (diff >= 4) return 'FINISHED';
   return null;
 }
 
@@ -161,7 +180,7 @@ interface LiveProgressBadgeProps {
 }
 
 const LiveProgressBadge: React.FC<LiveProgressBadgeProps> = ({ status }) => {
-  if (!status) return null;
+  if (!status || status === 'FINISHED') return null;
 
   if (status === 'SHOOTING') {
     return (
@@ -237,7 +256,9 @@ const StageScoreDisplay: React.FC<StageScoreDisplayProps> = ({
         ? 'bg-blue-50 border-blue-300 text-blue-900'
         : liveStatus === 'CALLED'
           ? 'bg-amber-50 border-amber-400 text-amber-950'
-          : 'bg-slate-50 border-slate-200 text-slate-400';
+          : liveStatus === 'FINISHED'
+            ? 'bg-slate-100 border-slate-300 text-slate-600'
+            : 'bg-slate-50 border-slate-200 text-slate-400';
 
   const unconfirmedLabel =
     liveStatus === 'SHOOTING'
@@ -246,7 +267,9 @@ const StageScoreDisplay: React.FC<StageScoreDisplayProps> = ({
         ? '控え待機中'
         : liveStatus === 'CALLED'
           ? '招集中'
-          : '行射前';
+          : liveStatus === 'FINISHED'
+            ? '行射終了'
+            : '行射前';
 
   return (
     <div className="flex items-center justify-end gap-2.5">
@@ -552,13 +575,14 @@ export default function ResultsPage() {
     });
   }, [participants]);
 
+  const currentRound: StandRoundIndex =
+    selectedTab === 'OVERALL' ? 1 : selectedTab;
+
   const groupOptions = useMemo(() => {
     let maxAssignedStand = 1;
     activeParticipants.forEach((p) => {
-      ([1, 2, 3] as StandRoundIndex[]).forEach((r) => {
-        const s = p.standAssignments[r]?.standGroup;
-        if (s && s > maxAssignedStand) maxAssignedStand = s;
-      });
+      const s = p.standAssignments[currentRound]?.standGroup;
+      if (s && s > maxAssignedStand) maxAssignedStand = s;
     });
 
     const groupsFromMaxStand = Math.ceil(maxAssignedStand / STANDS_PER_GROUP);
@@ -568,7 +592,7 @@ export default function ResultsPage() {
     const totalGroups = Math.max(1, groupsFromMaxStand, groupsFromPlayerCount);
 
     return Array.from({ length: totalGroups }, (_, i) => i + 1);
-  }, [activeParticipants]);
+  }, [activeParticipants, currentRound]);
 
   const searchedParticipants = useMemo(() => {
     if (searchTerm.trim() === '') return activeParticipants;
@@ -582,24 +606,97 @@ export default function ResultsPage() {
     });
   }, [activeParticipants, searchTerm]);
 
-  const currentRound: StandRoundIndex =
-    selectedTab === 'OVERALL' ? 1 : selectedTab;
+  /**
+   * ステージ別表示用の実在組リストを構築（0名空組は除外し、組ヘッダーの進行バッジは未確定の有効選手がいる組のみ点灯）
+   */
+  const visibleStageGroups = useMemo(() => {
+    return groupOptions
+      .map((groupNumber) => {
+        const [firstStandNumber, secondStandNumber] =
+          getStandNumbersByGroup(groupNumber);
+
+        const firstStandPlayers = searchedParticipants
+          .filter(
+            (p) =>
+              p.standAssignments[currentRound]?.standGroup === firstStandNumber,
+          )
+          .sort(
+            (a, b) =>
+              (a.standAssignments[currentRound]?.standOrder ?? 99) -
+              (b.standAssignments[currentRound]?.standOrder ?? 99),
+          );
+
+        const secondStandPlayers = searchedParticipants
+          .filter(
+            (p) =>
+              p.standAssignments[currentRound]?.standGroup ===
+              secondStandNumber,
+          )
+          .sort(
+            (a, b) =>
+              (a.standAssignments[currentRound]?.standOrder ?? 99) -
+              (b.standAssignments[currentRound]?.standOrder ?? 99),
+          );
+
+        const allInGroup = [...firstStandPlayers, ...secondStandPlayers];
+        if (allInGroup.length === 0) return null;
+
+        // 棄権・辞退以外かつ現ステージ未確定の選手が1名以上いる組のみヘッダーへ進行バッジを付与
+        const hasPendingActivePlayer = allInGroup.some(
+          (p) =>
+            !isParticipantAbsent(p) &&
+            !isStageConfirmed(getStageArrows(p, currentRound)),
+        );
+
+        const rawGroupLiveStatus =
+          hasPendingActivePlayer &&
+          matchCallState.activeCallGroup !== null &&
+          matchCallState.activeCallRound === currentRound
+            ? evaluateGroupLiveStatus(
+                groupNumber,
+                matchCallState.activeCallGroup,
+              )
+            : null;
+
+        const groupLiveStatus: ActiveLiveStatus =
+          rawGroupLiveStatus === 'FINISHED' ? null : rawGroupLiveStatus;
+
+        return {
+          groupNumber,
+          firstStandNumber,
+          secondStandNumber,
+          firstStandPlayers,
+          secondStandPlayers,
+          groupLiveStatus,
+        };
+      })
+      .filter(
+        (
+          item,
+        ): item is {
+          groupNumber: number;
+          firstStandNumber: number;
+          secondStandNumber: number;
+          firstStandPlayers: Participant[];
+          secondStandPlayers: Participant[];
+          groupLiveStatus: ActiveLiveStatus;
+        } => item !== null,
+      );
+  }, [groupOptions, searchedParticipants, currentRound, matchCallState]);
 
   /**
-   * 【招集解除時の進行表記完全消去ロジック】
-   * 招集ボタンが解除された際（activeCallGroup === null）は、
-   * entries 側の古い progressStatus を参照せず即座に null を返し、
-   * 「行射中」「控え待機中」「招集中」のバッジと枠線色をすべて消去する。
+   * 【招集解除時の進行表記完全消去 ＆ 確定済みガード付きステータス判定】
+   * 招集ボタンが解除された際（activeCallGroup === null）は即座に null を返し、
+   * 「行射中」「控え待機中」「招集中」「行射終了」の表記と枠線色をすべて消去する。
    */
   const resolvePlayerLiveStatus = (
     participant: Participant,
     round: StandRoundIndex,
     groupNumber?: number,
   ): ActiveLiveStatus => {
-    const isAbsent =
-      participant.checkInStatus === 'ABSENT' ||
-      participant.qualificationStatus === 'WITHDRAWN';
-    if (isAbsent) return null;
+    if (isParticipantAbsent(participant)) return null;
+
+    if (isStageConfirmed(getStageArrows(participant, round))) return null;
 
     if (
       matchCallState.activeCallGroup === null ||
@@ -648,12 +745,8 @@ export default function ResultsPage() {
     });
 
     return list.sort((a, b) => {
-      const isAbsentA =
-        a.participant.checkInStatus === 'ABSENT' ||
-        a.participant.qualificationStatus === 'WITHDRAWN';
-      const isAbsentB =
-        b.participant.checkInStatus === 'ABSENT' ||
-        b.participant.qualificationStatus === 'WITHDRAWN';
+      const isAbsentA = isParticipantAbsent(a.participant);
+      const isAbsentB = isParticipantAbsent(b.participant);
       if (isAbsentA !== isAbsentB) return isAbsentA ? 1 : -1;
 
       if (
@@ -686,17 +779,8 @@ export default function ResultsPage() {
     groupNumber: number,
     standNumber: number,
   ) => {
-    const isAbsent =
-      participant.checkInStatus === 'ABSENT' ||
-      participant.qualificationStatus === 'WITHDRAWN';
-
-    const arrows =
-      currentRound === 1
-        ? participant.stand1_arrows
-        : currentRound === 2
-          ? participant.stand2_arrows
-          : participant.stand3_arrows;
-
+    const isAbsent = isParticipantAbsent(participant);
+    const arrows = getStageArrows(participant, currentRound);
     const standOrder = participant.standAssignments[currentRound]?.standOrder;
     const confirmed = isStageConfirmed(arrows);
 
@@ -933,127 +1017,99 @@ export default function ResultsPage() {
 
         <CardContent className="p-4 sm:p-5 space-y-6">
           {selectedTab !== 'OVERALL' ? (
-            <>
-              {groupOptions.map((groupNumber) => {
-                const [firstStandNumber, secondStandNumber] =
-                  getStandNumbersByGroup(groupNumber);
-
-                const firstStandPlayers = searchedParticipants
-                  .filter(
-                    (p) =>
-                      p.standAssignments[currentRound]?.standGroup ===
-                      firstStandNumber,
-                  )
-                  .sort(
-                    (a, b) =>
-                      (a.standAssignments[currentRound]?.standOrder ?? 99) -
-                      (b.standAssignments[currentRound]?.standOrder ?? 99),
-                  );
-
-                const secondStandPlayers = searchedParticipants
-                  .filter(
-                    (p) =>
-                      p.standAssignments[currentRound]?.standGroup ===
-                      secondStandNumber,
-                  )
-                  .sort(
-                    (a, b) =>
-                      (a.standAssignments[currentRound]?.standOrder ?? 99) -
-                      (b.standAssignments[currentRound]?.standOrder ?? 99),
-                  );
-
-                const groupTotalPlayers =
-                  firstStandPlayers.length + secondStandPlayers.length;
-
-                if (searchTerm.trim() !== '' && groupTotalPlayers === 0) {
-                  return null;
-                }
-
-                const groupLiveStatus =
-                  matchCallState.activeCallGroup !== null &&
-                  matchCallState.activeCallRound === currentRound
-                    ? evaluateGroupLiveStatus(
-                        groupNumber,
-                        matchCallState.activeCallGroup,
-                      )
-                    : null;
-
-                return (
-                  <div
-                    key={groupNumber}
-                    className="space-y-4 border border-slate-200/90 rounded-2xl p-4 bg-white shadow-2xs"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between p-3 bg-slate-50 border border-slate-200/80 rounded-xl text-xs font-medium gap-2">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-slate-900 font-sans flex items-center gap-1">
-                          <Layers className="w-3.5 h-3.5 text-slate-700" />【
-                          {getStageName(currentRound)}】
-                        </span>
-                        <span className="text-slate-950 font-mono font-black bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded">
-                          立ちG: 第 {groupNumber} 組
-                        </span>
-                        <LiveProgressBadge status={groupLiveStatus} />
-                      </div>
-                      <span className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md self-start sm:self-auto">
-                        {currentRound === 1
-                          ? '午前・一手2射（1本目〇で甲矢的中賞 / 2中で一手束中賞）'
-                          : currentRound === 2
-                            ? '午後・一手2射（2中で一手束中賞）'
-                            : '午後・四矢4射（4中で四矢皆中賞）'}
-                      </span>
-                    </div>
-
-                    <div className="space-y-2.5 bg-slate-50/70 p-4 rounded-2xl border border-slate-200/90">
-                      <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                        <span className="px-2.5 py-0.5 rounded-md bg-slate-900 text-white font-mono text-xs font-black">
-                          第 {firstStandNumber} 立
+            visibleStageGroups.length === 0 ? (
+              <div className="py-12 text-center text-slate-400 text-xs font-medium bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+                {searchTerm.trim() !== ''
+                  ? '検索条件に一致する選手はいません。'
+                  : `${getStageName(currentRound)}に割り当てられた選手データはありません。`}
+              </div>
+            ) : (
+              <>
+                {visibleStageGroups.map(
+                  ({
+                    groupNumber,
+                    firstStandNumber,
+                    secondStandNumber,
+                    firstStandPlayers,
+                    secondStandPlayers,
+                    groupLiveStatus,
+                  }) => (
+                    <div
+                      key={groupNumber}
+                      className="space-y-4 border border-slate-200/90 rounded-2xl p-4 bg-white shadow-2xs"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between p-3 bg-slate-50 border border-slate-200/80 rounded-xl text-xs font-medium gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-slate-900 font-sans flex items-center gap-1">
+                            <Layers className="w-3.5 h-3.5 text-slate-700" />【
+                            {getStageName(currentRound)}】
+                          </span>
+                          <span className="text-slate-950 font-mono font-black bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded">
+                            立ちG: 第 {groupNumber} 組
+                          </span>
+                          <LiveProgressBadge status={groupLiveStatus} />
+                        </div>
+                        <span className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md self-start sm:self-auto">
+                          {currentRound === 1
+                            ? '午前・一手2射（1本目〇で甲矢的中賞 / 2中で一手束中賞）'
+                            : currentRound === 2
+                              ? '午後・一手2射（2中で一手束中賞）'
+                              : '午後・四矢4射（4中で四矢皆中賞）'}
                         </span>
                       </div>
 
-                      {firstStandPlayers.length === 0 ? (
-                        <div className="py-6 text-center text-slate-400 text-xs font-medium bg-white rounded-xl border border-dashed border-slate-200">
-                          第 {firstStandNumber} 立に該当する選手はいません。
+                      <div className="space-y-2.5 bg-slate-50/70 p-4 rounded-2xl border border-slate-200/90">
+                        <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                          <span className="px-2.5 py-0.5 rounded-md bg-slate-900 text-white font-mono text-xs font-black">
+                            第 {firstStandNumber} 立
+                          </span>
                         </div>
-                      ) : (
-                        <div className="space-y-2.5">
-                          {firstStandPlayers.map((p) =>
-                            renderParticipantRow(
-                              p,
-                              groupNumber,
-                              firstStandNumber,
-                            ),
-                          )}
-                        </div>
-                      )}
-                    </div>
 
-                    <div className="space-y-2.5 bg-slate-50/70 p-4 rounded-2xl border border-slate-200/90">
-                      <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                        <span className="px-2.5 py-0.5 rounded-md bg-slate-800 text-amber-400 font-mono text-xs font-black">
-                          第 {secondStandNumber} 立
-                        </span>
+                        {firstStandPlayers.length === 0 ? (
+                          <div className="py-6 text-center text-slate-400 text-xs font-medium bg-white rounded-xl border border-dashed border-slate-200">
+                            第 {firstStandNumber} 立に該当する選手はいません。
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {firstStandPlayers.map((p) =>
+                              renderParticipantRow(
+                                p,
+                                groupNumber,
+                                firstStandNumber,
+                              ),
+                            )}
+                          </div>
+                        )}
                       </div>
 
-                      {secondStandPlayers.length === 0 ? (
-                        <div className="py-6 text-center text-slate-400 text-xs font-medium bg-white rounded-xl border border-dashed border-slate-200">
-                          第 {secondStandNumber} 立に該当する選手はいません。
+                      <div className="space-y-2.5 bg-slate-50/70 p-4 rounded-2xl border border-slate-200/90">
+                        <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                          <span className="px-2.5 py-0.5 rounded-md bg-slate-800 text-amber-400 font-mono text-xs font-black">
+                            第 {secondStandNumber} 立
+                          </span>
                         </div>
-                      ) : (
-                        <div className="space-y-2.5">
-                          {secondStandPlayers.map((p) =>
-                            renderParticipantRow(
-                              p,
-                              groupNumber,
-                              secondStandNumber,
-                            ),
-                          )}
-                        </div>
-                      )}
+
+                        {secondStandPlayers.length === 0 ? (
+                          <div className="py-6 text-center text-slate-400 text-xs font-medium bg-white rounded-xl border border-dashed border-slate-200">
+                            第 {secondStandNumber} 立に該当する選手はいません。
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {secondStandPlayers.map((p) =>
+                              renderParticipantRow(
+                                p,
+                                groupNumber,
+                                secondStandNumber,
+                              ),
+                            )}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </>
+                  ),
+                )}
+              </>
+            )
           ) : (
             <div className="space-y-3">
               <div className="bg-slate-900 text-white px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-2xs">
@@ -1076,9 +1132,7 @@ export default function ResultsPage() {
                 <div className="space-y-2.5">
                   {overallRankedParticipants.map((item, idx) => {
                     const { participant: p } = item;
-                    const isAbsent =
-                      p.checkInStatus === 'ABSENT' ||
-                      p.qualificationStatus === 'WITHDRAWN';
+                    const isAbsent = isParticipantAbsent(p);
 
                     const rank =
                       p.finalRank ??
@@ -1090,8 +1144,8 @@ export default function ResultsPage() {
                           ) + 1
                         : idx + 1);
 
-                    // 総合成績タブでも招集解除中（activeCallGroup === null）は進行表記を一切出さない
-                    const overallLiveStatus: ActiveLiveStatus =
+                    // 総合成績タブでも招集解除中・該当ステージ確定済みの選手には進行表記を出さない
+                    const rawOverallLiveStatus: ActiveLiveStatus =
                       matchCallState.activeCallGroup !== null &&
                       matchCallState.activeCallRound !== null
                         ? resolvePlayerLiveStatus(
@@ -1099,6 +1153,11 @@ export default function ResultsPage() {
                             matchCallState.activeCallRound,
                           )
                         : null;
+
+                    const overallLiveStatus: ActiveLiveStatus =
+                      rawOverallLiveStatus === 'FINISHED'
+                        ? null
+                        : rawOverallLiveStatus;
 
                     const overallBorderClass = isAbsent
                       ? 'bg-rose-50/30 border-rose-200 opacity-65'
