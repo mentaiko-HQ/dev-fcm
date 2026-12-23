@@ -1,9 +1,10 @@
 /**
- * 【Firestore セキュリティルール（管理者認証厳格化 ＋ バリデーション統合版）】
+ * 【Firestore セキュリティルール（auth.ts 完全同期 ＋ 自己昇格防止 ＋ バリデーション統合版）】
  *
  * 役割:
  * - データベースへの不正アクセスや意図しないデータ破壊をサーバーサイドで防ぐ（フェイルセーフ）。
- * - 匿名認証の一般選手（/standby）とメール認証済みの運営管理者（/admin）の権限を厳密に分離。
+ * - auth.ts（SUPER_ADMIN_UID / users.{uid}.role / isAdmin）と権限判定を完全同期し、匿名選手と運営管理者を厳密に分離。
+ * - users/{userId} への本人書き込み時に role / isAdmin の改ざん（権限昇格）を遮断。
  * - isValidEntryUpdate() により、entries 更新時の許可フィールド（isSokuchu 含む）および射位構造を検証。
  */
 
@@ -16,32 +17,53 @@ service cloud.firestore {
     // 認可・検証ヘルパー関数群
     // ==========================================
 
-    // 1. 特権管理者判定（カスタムクレーム admin == true）
+    // 1. 特権管理者判定（カスタムクレーム admin == true または auth.ts の SUPER_ADMIN_UID）
     function isSuperAdmin() {
-      return request.auth != null &&
-        'admin' in request.auth.token &&
-        request.auth.token.admin == true;
+      return request.auth != null && (
+        request.auth.uid == 'p7lHcXpW3GRWhyikN4yPTReyto82' ||
+        ('admin' in request.auth.token && request.auth.token.admin == true)
+      );
     }
 
-    // 2. 運営管理者・スタッフ判定（匿名認証の一般選手を除外）
-    // - カスタムクレーム admin == true、またはメール認証等でログイン済みの運営アカウントのみ許可
+    // 2. users/{uid} ドキュメント上の管理者ロール判定（auth.ts の subscribeAdminSession と同期）
+    function hasAdminRoleInUsers() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'admin' ||
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('isAdmin', false) == true
+      );
+    }
+
+    // 3. 運営管理者・スタッフ判定（匿名認証の一般選手を除外）
     function isAdminOrStaff() {
       return request.auth != null && (
         isSuperAdmin() ||
         (
           request.auth.token.firebase.sign_in_provider != 'anonymous' &&
           'email' in request.auth.token &&
-          request.auth.token.email != null
+          request.auth.token.email != null &&
+          hasAdminRoleInUsers()
         )
       );
     }
 
-    // 3. ユーザー自身判定（匿名認証を含むログイン中UIDの一致検証）
+    // 4. ユーザー自身判定（匿名認証を含むログイン中UIDの一致検証）
     function isOwner(userId) {
       return request.auth != null && request.auth.uid == userId;
     }
 
-    // 4. 射位（1〜5番）および立・組構造バリデーション
+    // 5. 一般ユーザーによる users/{userId} 作成時の権限フィールド注入防止
+    function isSafeUserCreate() {
+      return !('role' in request.resource.data) &&
+             !('isAdmin' in request.resource.data);
+    }
+
+    // 6. 一般ユーザーによる users/{userId} 更新時の権限フィールド改ざん防止
+    function isSafeUserUpdate() {
+      return !request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['role', 'isAdmin']);
+    }
+
+    // 7. 射位（1〜5番）および立・組構造バリデーション
     function isValidStandStructure() {
       let data = request.resource.data;
       return (!('standOrder' in data) || data.standOrder == null || (data.standOrder is int && data.standOrder >= 1 && data.standOrder <= 5)) &&
@@ -49,7 +71,7 @@ service cloud.firestore {
              (!('groupNumber' in data) || data.groupNumber == null || (data.groupNumber is int && data.groupNumber >= 1));
     }
 
-    // 5. エントリー更新バリデーション（許可フィールドのみ更新可）
+    // 8. エントリー更新バリデーション（許可フィールドのみ更新可）
     function isValidEntryUpdate() {
       return request.resource.data.diff(resource.data).affectedKeys()
         .hasOnly([
@@ -71,12 +93,13 @@ service cloud.firestore {
     // 各コレクション アクセス制御定義
     // ==========================================
 
-    // 1. users コレクション（/standby での選手紐付け・FCMトークン保存用）
-    // - 選手本人は自分のドキュメントのみ読み書き可（他選手のFCMトークン閲覧を防止）
-    // - 運営管理者は配信対象確認・管理のため全件読み書き可
+    // 1. users コレクション（/standby での選手紐付け・FCMトークン保存用 ＋ 運営ロール保持）
+    // - 選手本人は自分のドキュメントのみ読み書き可（他選手のFCMトークン閲覧・role/isAdminの自己昇格を防止）
+    // - 運営管理者は配信対象確認・スタッフ権限管理のため全件読み書き可
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdminOrStaff();
-      allow create, update: if isOwner(userId) || isAdminOrStaff();
+      allow create: if isAdminOrStaff() || (isOwner(userId) && isSafeUserCreate());
+      allow update: if isAdminOrStaff() || (isOwner(userId) && isSafeUserUpdate());
       allow delete: if isAdminOrStaff();
     }
 
