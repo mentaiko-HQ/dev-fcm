@@ -83,12 +83,23 @@ const PLAYERS_PER_GROUP = PLAYERS_PER_STAND * STANDS_PER_GROUP;
 
 type ResultTabKey = 1 | 2 | 3 | 'OVERALL';
 
-type ActiveLiveStatus = 'CALLED' | 'IN_STAND' | 'SHOOTING' | 'FINISHED' | null;
+type GroupHeaderLiveStatus = 'CALLED' | 'IN_STAND' | 'SHOOTING' | null;
+
+type ActiveLiveStatus = GroupHeaderLiveStatus | 'FINISHED';
 
 interface MatchCallState {
   currentRound: StandRoundIndex;
   activeCallRound: StandRoundIndex | null;
   activeCallGroup: number | null;
+}
+
+interface VisibleStageGroup {
+  groupNumber: number;
+  firstStandNumber: number;
+  secondStandNumber: number;
+  firstStandPlayers: Participant[];
+  secondStandPlayers: Participant[];
+  groupLiveStatus: GroupHeaderLiveStatus;
 }
 
 // ==========================================
@@ -609,79 +620,69 @@ export default function ResultsPage() {
   /**
    * ステージ別表示用の実在組リストを構築（0名空組は除外し、組ヘッダーの進行バッジは未確定の有効選手がいる組のみ点灯）
    */
-  const visibleStageGroups = useMemo(() => {
-    return groupOptions
-      .map((groupNumber) => {
-        const [firstStandNumber, secondStandNumber] =
-          getStandNumbersByGroup(groupNumber);
+  const visibleStageGroups = useMemo<VisibleStageGroup[]>(() => {
+    const result: VisibleStageGroup[] = [];
 
-        const firstStandPlayers = searchedParticipants
-          .filter(
-            (p) =>
-              p.standAssignments[currentRound]?.standGroup === firstStandNumber,
-          )
-          .sort(
-            (a, b) =>
-              (a.standAssignments[currentRound]?.standOrder ?? 99) -
-              (b.standAssignments[currentRound]?.standOrder ?? 99),
-          );
+    for (const groupNumber of groupOptions) {
+      const [firstStandNumber, secondStandNumber] =
+        getStandNumbersByGroup(groupNumber);
 
-        const secondStandPlayers = searchedParticipants
-          .filter(
-            (p) =>
-              p.standAssignments[currentRound]?.standGroup ===
-              secondStandNumber,
-          )
-          .sort(
-            (a, b) =>
-              (a.standAssignments[currentRound]?.standOrder ?? 99) -
-              (b.standAssignments[currentRound]?.standOrder ?? 99),
-          );
-
-        const allInGroup = [...firstStandPlayers, ...secondStandPlayers];
-        if (allInGroup.length === 0) return null;
-
-        // 棄権・辞退以外かつ現ステージ未確定の選手が1名以上いる組のみヘッダーへ進行バッジを付与
-        const hasPendingActivePlayer = allInGroup.some(
+      const firstStandPlayers = searchedParticipants
+        .filter(
           (p) =>
-            !isParticipantAbsent(p) &&
-            !isStageConfirmed(getStageArrows(p, currentRound)),
+            p.standAssignments[currentRound]?.standGroup === firstStandNumber,
+        )
+        .sort(
+          (a, b) =>
+            (a.standAssignments[currentRound]?.standOrder ?? 99) -
+            (b.standAssignments[currentRound]?.standOrder ?? 99),
         );
 
-        const rawGroupLiveStatus =
-          hasPendingActivePlayer &&
-          matchCallState.activeCallGroup !== null &&
-          matchCallState.activeCallRound === currentRound
-            ? evaluateGroupLiveStatus(
-                groupNumber,
-                matchCallState.activeCallGroup,
-              )
-            : null;
+      const secondStandPlayers = searchedParticipants
+        .filter(
+          (p) =>
+            p.standAssignments[currentRound]?.standGroup === secondStandNumber,
+        )
+        .sort(
+          (a, b) =>
+            (a.standAssignments[currentRound]?.standOrder ?? 99) -
+            (b.standAssignments[currentRound]?.standOrder ?? 99),
+        );
 
-        const groupLiveStatus: ActiveLiveStatus =
-          rawGroupLiveStatus === 'FINISHED' ? null : rawGroupLiveStatus;
+      const allInGroup = [...firstStandPlayers, ...secondStandPlayers];
+      if (allInGroup.length === 0) continue;
 
-        return {
-          groupNumber,
-          firstStandNumber,
-          secondStandNumber,
-          firstStandPlayers,
-          secondStandPlayers,
-          groupLiveStatus,
-        };
-      })
-      .filter(
-        (
-          item,
-        ): item is {
-          groupNumber: number;
-          firstStandNumber: number;
-          secondStandNumber: number;
-          firstStandPlayers: Participant[];
-          secondStandPlayers: Participant[];
-          groupLiveStatus: ActiveLiveStatus;
-        } => item !== null,
+      // 棄権・辞退以外かつ現ステージ未確定の選手が1名以上いる組のみヘッダーへ進行バッジを付与
+      const hasPendingActivePlayer = allInGroup.some(
+        (p) =>
+          !isParticipantAbsent(p) &&
+          !isStageConfirmed(getStageArrows(p, currentRound)),
       );
+
+      const rawGroupLiveStatus =
+        hasPendingActivePlayer &&
+        matchCallState.activeCallGroup !== null &&
+        matchCallState.activeCallRound === currentRound
+          ? evaluateGroupLiveStatus(
+              groupNumber,
+              matchCallState.activeCallGroup,
+            )
+          : null;
+
+      const groupLiveStatus: GroupHeaderLiveStatus =
+        rawGroupLiveStatus === 'FINISHED' ? null : rawGroupLiveStatus;
+
+      result.push({
+        groupNumber,
+        firstStandNumber,
+        secondStandNumber,
+        firstStandPlayers,
+        secondStandPlayers,
+        groupLiveStatus,
+      });
+    }
+
+    return result;
   }, [groupOptions, searchedParticipants, currentRound, matchCallState]);
 
   /**
@@ -1154,7 +1155,7 @@ export default function ResultsPage() {
                           )
                         : null;
 
-                    const overallLiveStatus: ActiveLiveStatus =
+                    const overallLiveStatus: GroupHeaderLiveStatus =
                       rawOverallLiveStatus === 'FINISHED'
                         ? null
                         : rawOverallLiveStatus;

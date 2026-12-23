@@ -1,26 +1,27 @@
 /**
- * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2 完全互換・誤押下キャンセル防止版)】
+ * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2・厳密立抽出/空組・終盤送り・誤爆防止版)】
  *
  * 役割:
  * 1. 既存の関数名 `onMatchProgressUpdated` (matches/{matchId} の onDocumentWritten) を完全維持。
  * 2. 「組別 順送り招集ボタン（activeCallGroup の更新）」と、
  *    従来の「進行インクリメント（currentStandGroup + 2 の自動呼出）」の双方を自動判別して処理。
- * 3. 「1組＝2立（第 2N-1 立・第 2N 立）」構造と「単一立」構造の双方に対応し、
- *    entries コレクション（selectedEntryId 紐付け）および users コレクション（standAssignments 直接保持）の両経路から
- *    対象選手の FCM トークンを漏れなく抽出。
- * 4. 対象端末へ「メッセージ通知」「バイブレーション（振動）」「通知音」を同時送出するマルチキャスト一括送信を実行し、
- *    結果を `matches/{matchId}/call_logs` サブコレクションへ自動記録・同期。
+ * 3. 「1組＝2立（第 2N-1 立・第 2N 立）」構造に厳密準拠し、対象組の2つの立（firstStand / secondStand）に
+ *    割り当てられた有効出場選手のみを抽出して FCM マルチキャスト一括送信を実行。
+ * 4. 送信実績を `matches/{matchId}/call_logs` サブコレクションへ自動記録・同期。
  *
  * フールプルーフ設計（事故前・対人間）:
- * - 本部管理画面で「誤押下キャンセル（第 N 組 → 第 N-1 組へ戻す）」が実行された際（同一ステージ内で activeCallGroup が減少した場合）は、
- *   既に通知済みの第 N-1 組へ重複してFCM通知が再送信されるのを入口で完全遮断。
- * - 招集対象組（activeCallGroup）も進行組（currentStandGroup）も変化していない更新（スコア修正や招集解除時など）は即時リターン。
- * - 棄権選手（ABSENT / WITHDRAWN）は通知対象から除外。
+ * - 誤爆防止1: 従来の `assignedStand === targetGroupNumber` 条件を削除し、`firstStand` / `secondStand` のみに厳密限定。
+ *   これにより第2組招集時の第2立誤爆や、終盤進行送り時の終了済み立への再通知を完全遮断。
+ * - 誤爆防止2: 所属団体一致（matchedByTeam）を削除し、個人選手紐付け（selectedEntryId / participantId）を主経路に厳格化。
+ *   個人戦で同支部・無所属の別組選手へ毎回通知が飛ぶ事故を完全防止。
+ * - 誤爆防止3: 0名空組通過や終盤進行送り（targetPlayerCount === 0）は即座に通知スキップ。
+ * - 誤押下キャンセル（同一ステージ内で activeCallGroup が減少した場合）および招集解除（null）は重複通知防止のため即時リターン。
+ * - 棄権選手（ABSENT / WITHDRAWN）は通知対象から除外（selectedEntryId 紐付け済み棄権選手が古い users.standAssignments で誤抽出されることも遮断）。
  *
  * フェイルセーフ設計（事故後・対故障）:
  * - 失効・無効トークン（invalid-registration-token / registration-token-not-registered）を検知した場合は、
  *   users ドキュメントから該当トークンを自動削除（自己修復バッチ処理）。
- * - 万が一の例外発生時も Cloud Functions をクラッシュさせず構造化エラーログと call_logs へのエラーステータス記録を実行。
+ * - 万が一の例外発生時も Cloud Functions をクラッシュさせず構造化エラーログを出力。
  */
 
 import { onDocumentWritten } from 'firebase-functions/v2/firestore';
@@ -79,6 +80,36 @@ function getRoundLabel(round: 1 | 2 | 3): string {
     default:
       return `第${round}ステージ`;
   }
+}
+
+/**
+ * standAssignments オブジェクトから指定ステージの立番号を安全に取得する
+ * 第3ステージは第2ステージ（午後立）と共有される仕様に準拠
+ */
+function resolveAssignedStandNumber(
+  assignments: Record<string, { standGroup?: unknown }> | undefined,
+  round: 1 | 2 | 3,
+): number | null {
+  if (!assignments || typeof assignments !== 'object') return null;
+
+  const roundKey = String(round);
+  const fallbackKey = round === 3 ? '2' : round === 2 ? '3' : null;
+
+  const rawPrimary = assignments[roundKey]?.standGroup;
+  const primaryNum = Number(rawPrimary);
+  if (Number.isFinite(primaryNum) && primaryNum >= 1) {
+    return Math.floor(primaryNum);
+  }
+
+  if (fallbackKey) {
+    const rawFallback = assignments[fallbackKey]?.standGroup;
+    const fallbackNum = Number(rawFallback);
+    if (Number.isFinite(fallbackNum) && fallbackNum >= 1) {
+      return Math.floor(fallbackNum);
+    }
+  }
+
+  return null;
 }
 
 export const onMatchProgressUpdated = onDocumentWritten(
@@ -152,8 +183,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
     }
 
     // ケースA-キャンセル（フールプルーフ）:
-    // 同一ステージ内で「誤押下キャンセル（Undo）」により activeCallGroup が減少した場合（例: 第2組 -> 第1組）は、
-    // 既に通知済みの第 N-1 組へ重複してプッシュ通知を送らないよう遮断して終了
+    // 同一ステージ内で「誤押下キャンセル（Undo）」により activeCallGroup が減少した場合は重複通知を遮断
     if (
       beforeActiveCallGroup !== null &&
       afterActiveCallGroup !== null &&
@@ -202,7 +232,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
         `【自動進行検知】${getRoundLabel(targetRound)} 現在: 第${afterGroup}組 -> 2組先呼出対象: 第${targetGroupNumber}組`,
       );
     } else {
-      // 招集状態にも進行組にも変化がない場合は早期リターン（フールプルーフ）
+      // 招集状態にも進行組にも変化がない場合は早期リターン（テロップ更新・ステージ表示切替等）
       console.log(
         `【スキップ】招集組・進行組の変化なし（activeCallGroup: ${afterActiveCallGroup}, currentStandGroup: ${afterGroup}）`,
       );
@@ -214,14 +244,15 @@ export const onMatchProgressUpdated = onDocumentWritten(
     // 第 N 組に対応する前半立 (2N-1) と後半立 (2N) を算出
     const [firstStand, secondStand] = getStandNumbersByGroup(targetGroupNumber);
     const roundLabel = getRoundLabel(targetRound);
+    const notificationTag = `kyudo-call-round${targetRound}-group${targetGroupNumber}`;
 
     try {
       // -------------------------------------------------------------
-      // 2. 対象選手および FCM トークンの多層抽出（entries 連携 ＋ users 直接保持の両対応）
+      // 2. 対象選手および FCM トークンの厳密抽出（1組＝2立・個人紐付け優先）
       // -------------------------------------------------------------
       const entriesSnapshot = await db.collection('entries').get();
       const targetEntryIds = new Set<string>();
-      const targetOrganizations = new Set<string>();
+      const excludedEntryIds = new Set<string>();
       let targetPlayerCount = 0;
 
       entriesSnapshot.forEach((docSnap) => {
@@ -230,34 +261,33 @@ export const onMatchProgressUpdated = onDocumentWritten(
           eData.checkInStatus === 'ABSENT' ||
           eData.qualificationStatus === 'WITHDRAWN'
         ) {
+          excludedEntryIds.add(docSnap.id);
           return;
         }
 
-        const assignments = eData.standAssignments || {};
-        const roundAssign =
-          assignments[targetRound] ||
-          (targetRound === 3 ? assignments[2] : undefined) ||
-          {};
-        const assignedStand = Number(roundAssign.standGroup);
+        const assignedStand = resolveAssignedStandNumber(
+          eData.standAssignments as
+            | Record<string, { standGroup?: unknown }>
+            | undefined,
+          targetRound,
+        );
 
-        // 1組＝2立（firstStand または secondStand）に一致、あるいは組番号そのものに一致する選手を抽出
-        if (
-          assignedStand === firstStand ||
-          assignedStand === secondStand ||
-          assignedStand === targetGroupNumber
-        ) {
+        // 1組＝2立（firstStand または secondStand）に厳密一致する選手のみ抽出
+        if (assignedStand === firstStand || assignedStand === secondStand) {
           targetPlayerCount++;
           targetEntryIds.add(docSnap.id);
-          if (
-            typeof eData.organization === 'string' &&
-            eData.organization.trim().length > 0
-          ) {
-            targetOrganizations.add(eData.organization.trim());
-          }
         }
       });
 
-      // users コレクションから該当選手のトークンを収集（重複排除）
+      // 0名空組または終盤進行送り（実在組超過）の場合は送信せず終了
+      if (targetPlayerCount === 0) {
+        console.log(
+          `【スキップ】${roundLabel} 第${targetGroupNumber}組（第${firstStand}・${secondStand}立）の有効出場選手は0名です（空組・終盤送りのため通知なし）。`,
+        );
+        return;
+      }
+
+      // users コレクションから対象選手のトークンを収集（重複排除）
       const usersSnapshot = await db.collection('users').get();
       const tokenMap = new Map<string, TokenTargetInfo>();
 
@@ -267,44 +297,40 @@ export const onMatchProgressUpdated = onDocumentWritten(
           typeof userData.fcmToken === 'string' ? userData.fcmToken.trim() : '';
         if (!rawToken) return;
 
-        // 経路1: selectedEntryId が対象選手IDに含まれている
-        const selectedEntryId =
-          typeof userData.selectedEntryId === 'string'
-            ? userData.selectedEntryId.trim()
-            : '';
-        const matchedByEntryId =
-          selectedEntryId.length > 0 && targetEntryIds.has(selectedEntryId);
-
-        // 経路2: users ドキュメント内の standAssignments.{round}.standGroup が対象立・組に一致（既存仕様互換）
-        const userStandAssign =
-          userData.standAssignments?.[targetRound]?.standGroup;
-        const matchedByDirectStand =
-          typeof userStandAssign === 'number' &&
-          (userStandAssign === firstStand ||
-            userStandAssign === secondStand ||
-            userStandAssign === targetGroupNumber);
-
-        // 経路3: チーム選択（teamId / organization）が対象選手の所属団体に一致
-        const userTeam = String(
-          userData.teamId ||
-            userData.selectedTeam ||
-            userData.organization ||
-            '',
+        const linkedEntryId = String(
+          userData.selectedEntryId || userData.participantId || '',
         ).trim();
-        const matchedByTeam =
-          userTeam.length > 0 && targetOrganizations.has(userTeam);
 
-        if (matchedByEntryId || matchedByDirectStand || matchedByTeam) {
-          if (!tokenMap.has(rawToken)) {
-            tokenMap.set(rawToken, {
-              token: rawToken,
-              userRef: userDoc.ref,
-              name:
-                typeof userData.playerName === 'string'
-                  ? userData.playerName
-                  : '選手',
-            });
+        // 経路1（主経路）: 個人選手IDが紐付けられている場合、entries 側の最新立順・棄権状態で厳密判定
+        if (linkedEntryId.length > 0) {
+          if (excludedEntryIds.has(linkedEntryId)) {
+            return;
           }
+          if (!targetEntryIds.has(linkedEntryId)) {
+            return;
+          }
+        } else {
+          // 経路2（レガシー互換）: selectedEntryId 未設定端末のみ users.standAssignments の厳密立番号一致で判定
+          const userStand = resolveAssignedStandNumber(
+            userData.standAssignments as
+              | Record<string, { standGroup?: unknown }>
+              | undefined,
+            targetRound,
+          );
+          if (userStand !== firstStand && userStand !== secondStand) {
+            return;
+          }
+        }
+
+        if (!tokenMap.has(rawToken)) {
+          tokenMap.set(rawToken, {
+            token: rawToken,
+            userRef: userDoc.ref,
+            name:
+              typeof userData.playerName === 'string'
+                ? userData.playerName
+                : '選手',
+          });
         }
       });
 
@@ -320,7 +346,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
       // トークンが0件の場合のハンドリング
       if (validTokensWithRefs.length === 0) {
         console.log(
-          `【ログ】${roundLabel} 第${targetGroupNumber}組（第${firstStand}・${secondStand}立）に該当する登録FCMトークンがありません。`,
+          `【ログ】${roundLabel} 第${targetGroupNumber}組（第${firstStand}・${secondStand}立 / 対象${targetPlayerCount}名）に該当する登録FCMトークンがありません。`,
         );
         return;
       }
@@ -328,7 +354,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
       const tokens = validTokensWithRefs.map((item) => item.token);
 
       // -------------------------------------------------------------
-      // 3. FCM マルチキャストメッセージ構築（既存の高優先度・バイブレーション・音声設定を完全維持）
+      // 3. FCM マルチキャストメッセージ構築（高優先度・バイブレーション・音声設定）
       // -------------------------------------------------------------
       const multicastMessage: admin.messaging.MulticastMessage = {
         tokens,
@@ -337,12 +363,16 @@ export const onMatchProgressUpdated = onDocumentWritten(
           body: notificationBody,
         },
         data: {
+          title: notificationTitle,
+          body: notificationBody,
+          tag: notificationTag,
           matchId: String(matchId),
           targetStandGroup: String(targetGroupNumber),
           firstStand: String(firstStand),
           secondStand: String(secondStand),
           currentRound: String(targetRound),
           click_action: '/standby',
+          url: '/standby',
         },
         webpush: {
           headers: {
@@ -357,7 +387,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
             silent: false,
             requireInteraction: true,
             renotify: true,
-            tag: `kyudo-call-round${targetRound}-group${targetGroupNumber}`,
+            tag: notificationTag,
           },
           fcmOptions: {
             link: '/standby',
@@ -394,7 +424,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
       // -------------------------------------------------------------
       const response = await messaging.sendEachForMulticast(multicastMessage);
       console.log(
-        `【FCM結果】成功: ${response.successCount} 件, 失敗: ${response.failureCount} 件 (対象: 第${targetGroupNumber}組 / 第${firstStand}・${secondStand}立)`,
+        `【FCM結果】成功: ${response.successCount} 件, 失敗: ${response.failureCount} 件 (対象: 第${targetGroupNumber}組 / 第${firstStand}・${secondStand}立 / 選手${targetPlayerCount}名)`,
       );
 
       // -------------------------------------------------------------
@@ -458,8 +488,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
 
       if (matchingLogDoc) {
         await matchingLogDoc.ref.update({
-          targetPlayerCount:
-            targetPlayerCount > 0 ? targetPlayerCount : tokens.length,
+          targetPlayerCount,
           tokensFoundCount: tokens.length,
           sentSuccessCount: response.successCount,
           sentFailureCount: response.failureCount,
@@ -480,8 +509,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
             secondStandNumber: secondStand,
             title: notificationTitle,
             body: notificationBody,
-            targetPlayerCount:
-              targetPlayerCount > 0 ? targetPlayerCount : tokens.length,
+            targetPlayerCount,
             tokensFoundCount: tokens.length,
             sentSuccessCount: response.successCount,
             sentFailureCount: response.failureCount,

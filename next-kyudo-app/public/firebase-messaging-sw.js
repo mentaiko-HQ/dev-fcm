@@ -1,44 +1,94 @@
 /**
- * 【FCM バックグラウンド通知受信 ＆ タップ遷移制御 Service Worker】
+ * 【FCM バックグラウンド通知受信 ＆ タップ遷移制御 Service Worker（通知表示確実化版）】
  *
  * 役割:
- * - スマートフォンがスリープ中またはブラウザがバックグラウンドにある状態でFCM通知を受信・表示。
+ * - スマートフォンがスリープ中またはブラウザがバックグラウンドにある状態でFCM通知を確実に受信・表示する。
  * - 通知バナーをタップした際、指定された遷移先（/standby または /results）へ確実にナビゲートする。
  *
  * フールプルーフ設計:
+ * - Web Push（userVisibleOnly: true）仕様に従い、payload.notification の有無にかかわらず
+ *   push イベント受信時は必ず self.registration.showNotification() を実行し、
+ *   バックグラウンド無表示および iOS PWA での購読強制失効を防止する。
+ * - 同一の tag を指定することで同一組の重複通知バナー乱立を防止する。
  * - 既に同一オリジンのタブが開いている場合は新規タブを乱立させず、既存タブをフォーカスして遷移させる。
  *
  * フェイルセーフ設計:
- * - ペイロード欠損時でもデフォルトのタイトル・遷移先 (/standby) へ安全にフォールバック。
+ * - JSON ペイロードの解析に失敗した場合でもテキストとして安全にフォールバックし、デフォルト通知を表示する。
+ * - install / activate 時に skipWaiting() および clients.claim() を実行し、古い SW の残留を防止する。
  */
+
+self.addEventListener('install', function (event) {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener('activate', function (event) {
+  event.waitUntil(self.clients.claim());
+});
 
 self.addEventListener('push', function (event) {
   if (!event.data) return;
 
+  let payload = {};
   try {
-    const payload = event.data.json();
-    // browserが自動でnotificationフィールドを表示する場合は二重表示を避けるためスキップ
-    if (payload.notification) {
-      return;
+    payload = event.data.json() || {};
+  } catch (jsonErr) {
+    try {
+      const textBody = event.data.text();
+      payload = {
+        notification: {
+          title: '【招集呼出】第5回めんたいこ杯',
+          body: textBody || '出番が近づいています。招集状況を確認してください。',
+        },
+      };
+    } catch (textErr) {
+      console.error('【SW Push解析エラー】:', jsonErr, textErr);
+      payload = {};
     }
-
-    const data = payload.data || {};
-    const title = data.title || '【招集呼出】第5回めんたいこ杯';
-    const options = {
-      body: data.body || '出番が近づいています。招集状況を確認してください。',
-      icon: '/favicon.ico',
-      badge: '/favicon.ico',
-      vibrate: [300, 150, 300, 150, 300],
-      requireInteraction: true,
-      data: {
-        url: data.click_action || data.url || '/standby',
-      },
-    };
-
-    event.waitUntil(self.registration.showNotification(title, options));
-  } catch (err) {
-    console.error('【SW Push解析エラー】:', err);
   }
+
+  const notif = payload.notification || {};
+  const data = payload.data || {};
+  const fcmOptions = payload.fcmOptions || {};
+
+  const title =
+    notif.title || data.title || '【招集呼出】第5回めんたいこ杯';
+  const body =
+    notif.body ||
+    data.body ||
+    '出番が近づいています。招集状況を確認してください。';
+
+  const targetLink =
+    data.click_action ||
+    data.url ||
+    notif.click_action ||
+    fcmOptions.link ||
+    '/standby';
+
+  const tag =
+    notif.tag ||
+    data.tag ||
+    (data.currentRound && data.targetStandGroup
+      ? 'kyudo-call-round' + data.currentRound + '-group' + data.targetStandGroup
+      : 'kyudo-call-default');
+
+  const options = {
+    body: body,
+    icon: notif.icon || '/favicon.ico',
+    badge: notif.badge || '/favicon.ico',
+    vibrate: [300, 150, 300, 150, 300],
+    requireInteraction: true,
+    renotify: true,
+    tag: tag,
+    data: {
+      url: targetLink,
+      click_action: targetLink,
+      matchId: data.matchId || '',
+      currentRound: data.currentRound || '',
+      targetStandGroup: data.targetStandGroup || '',
+    },
+  };
+
+  event.waitUntil(self.registration.showNotification(title, options));
 });
 
 self.addEventListener('notificationclick', function (event) {
@@ -56,7 +106,7 @@ self.addEventListener('notificationclick', function (event) {
   const targetUrl = new URL(fcmLink, self.location.origin).href;
 
   event.waitUntil(
-    clients
+    self.clients
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then(function (clientList) {
         for (let i = 0; i < clientList.length; i++) {
@@ -65,16 +115,18 @@ self.addEventListener('notificationclick', function (event) {
             client.url.startsWith(self.location.origin) &&
             'focus' in client
           ) {
-            client.focus();
-            if ('navigate' in client) {
-              return client.navigate(targetUrl);
-            }
-            return;
+            return client.focus().then(function () {
+              if ('navigate' in client) {
+                return client.navigate(targetUrl);
+              }
+              return undefined;
+            });
           }
         }
-        if (clients.openWindow) {
-          return clients.openWindow(targetUrl);
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(targetUrl);
         }
+        return undefined;
       })
       .catch(function (err) {
         console.error('【SW 通知クリック遷移エラー】:', err);
