@@ -1,5 +1,5 @@
 /**
- * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2・厳密立抽出/空組・終盤送り・誤爆防止・PNGアイコン統一版)】
+ * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2・厳密立抽出/空組・終盤送り・誤爆防止・通知専用PNGアイコン版)】
  *
  * 役割:
  * 1. 既存の関数名 `onMatchProgressUpdated` (matches/{matchId} の onDocumentWritten) を完全維持。
