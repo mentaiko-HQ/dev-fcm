@@ -35,7 +35,7 @@ const db = admin.firestore();
 const messaging = admin.messaging();
 
 const STANDS_PER_GROUP = 2;
-const NOTIFICATION_ICON_PATH = '/icons/icon-192x192.png';
+const NOTIFICATION_ICON_PATH = '/icons/call-notification-192x192.png';
 
 interface MatchData {
   matchId?: string;

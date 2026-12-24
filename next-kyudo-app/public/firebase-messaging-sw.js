@@ -74,7 +74,7 @@ self.addEventListener('push', function (event) {
 
   const options = {
     body: body,
-    icon: notif.icon || data.icon || '/icons/icon-192x192.png',
+    icon: notif.icon || data.icon || '/icons/call-notification-192x192.png',
     vibrate: [300, 150, 300, 150, 300],
     requireInteraction: true,
     renotify: true,
