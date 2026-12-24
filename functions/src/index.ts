@@ -1,5 +1,5 @@
 /**
- * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2・厳密立抽出/空組・終盤送り・誤爆防止版)】
+ * 【主要機能要件3: 大会進行・順送り招集に応じたFCMプッシュ通知自動送信 (Cloud Functions v2・厳密立抽出/空組・終盤送り・誤爆防止・PNGアイコン統一版)】
  *
  * 役割:
  * 1. 既存の関数名 `onMatchProgressUpdated` (matches/{matchId} の onDocumentWritten) を完全維持。
@@ -35,6 +35,7 @@ const db = admin.firestore();
 const messaging = admin.messaging();
 
 const STANDS_PER_GROUP = 2;
+const NOTIFICATION_ICON_PATH = '/icons/icon-192x192.png';
 
 interface MatchData {
   matchId?: string;
@@ -365,6 +366,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
         data: {
           title: notificationTitle,
           body: notificationBody,
+          icon: NOTIFICATION_ICON_PATH,
           tag: notificationTag,
           matchId: String(matchId),
           targetStandGroup: String(targetGroupNumber),
@@ -381,8 +383,7 @@ export const onMatchProgressUpdated = onDocumentWritten(
           notification: {
             title: notificationTitle,
             body: notificationBody,
-            icon: '/favicon.ico',
-            badge: '/favicon.ico',
+            icon: NOTIFICATION_ICON_PATH,
             vibrate: [300, 150, 300, 150, 300],
             silent: false,
             requireInteraction: true,

@@ -1,5 +1,5 @@
 /**
- * 【FCM バックグラウンド通知受信 ＆ タップ遷移制御 Service Worker（通知表示確実化版）】
+ * 【FCM バックグラウンド通知受信 ＆ タップ遷移制御 Service Worker（通知表示確実化・PNGアイコン統一版）】
  *
  * 役割:
  * - スマートフォンがスリープ中またはブラウザがバックグラウンドにある状態でFCM通知を確実に受信・表示する。
@@ -11,6 +11,7 @@
  *   バックグラウンド無表示および iOS PWA での購読強制失効を防止する。
  * - 同一の tag を指定することで同一組の重複通知バナー乱立を防止する。
  * - 既に同一オリジンのタブが開いている場合は新規タブを乱立させず、既存タブをフォーカスして遷移させる。
+ * - Android ステータスバーでの白塗り四角化を防ぐため、badge は透過モノクロ画像が明示指定された場合のみ付与する。
  *
  * フェイルセーフ設計:
  * - JSON ペイロードの解析に失敗した場合でもテキストとして安全にフォールバックし、デフォルト通知を表示する。
@@ -73,8 +74,7 @@ self.addEventListener('push', function (event) {
 
   const options = {
     body: body,
-    icon: notif.icon || '/favicon.ico',
-    badge: notif.badge || '/favicon.ico',
+    icon: notif.icon || data.icon || '/icons/icon-192x192.png',
     vibrate: [300, 150, 300, 150, 300],
     requireInteraction: true,
     renotify: true,
@@ -87,6 +87,10 @@ self.addEventListener('push', function (event) {
       targetStandGroup: data.targetStandGroup || '',
     },
   };
+
+  if (notif.badge) {
+    options.badge = notif.badge;
+  }
 
   event.waitUntil(self.registration.showNotification(title, options));
 });
