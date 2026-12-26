@@ -1,5 +1,6 @@
 import React from 'react';
 import type { Metadata } from 'next';
+import { AdminAuthGuard } from '@/components/AdminAuthGuard';
 
 export const metadata: Metadata = {
   title: '本部運営管理コンソール',
@@ -12,5 +13,5 @@ export default function AdminLayout({
 }: {
   children: React.ReactNode;
 }) {
-  return <>{children}</>;
+  return <AdminAuthGuard>{children}</AdminAuthGuard>;
 }

@@ -1,10 +1,12 @@
 /**
- * 【認証・セッション管理モジュール】
+ * 【認証・セッション管理モジュール（匿名セッション明示遮断対応版）】
  * 役割:
  * - Firebase Authenticationを用いたログイン/ログアウト処理。
  * - ログイン状態およびFirestore(usersコレクション)の権限(role)に基づく管理者セッションの監視。
  *
- * フールプルーフ設計（未認証・権限不足の入口遮断）:
+ * フールプルーフ設計（未認証・権限不足・匿名セッションの入口遮断）:
+ * - 一般選手用の匿名セッション（user.isAnonymous === true）を検知した場合、
+ *   Firestore照会を行わず即座に非管理者（isAdmin: false）として遮断する。
  * - 【強制突破】特定の開発者UIDをスーパー管理者に指定。Firestoreのルールエラーや設定ミスが起きていても確実にログインさせる。
  * - ログイン失敗時の生のエラーコードを詳細な日本語メッセージに変換し、原因特定を容易にする。
  *
@@ -21,9 +23,12 @@ import {
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
 
+const SUPER_ADMIN_UID = 'p7lHcXpW3GRWhyikN4yPTReyto82';
+
 export interface SessionStatus {
   isAuthenticated: boolean;
   isAdmin: boolean;
+  isAnonymous?: boolean;
   uid: string | null;
   email: string | null;
   isLoading: boolean;
@@ -35,13 +40,30 @@ export function subscribeAdminSession(
 ) {
   return onAuthStateChanged(auth, async (user) => {
     if (user) {
+      // 一般選手用の匿名認証セッションは即座に非管理者として遮断
+      if (user.isAnonymous) {
+        console.warn(
+          `【匿名セッション検知】UID: ${user.uid} は一般選手用の匿名セッションのため管理操作を遮断します。`,
+        );
+        callback({
+          isAuthenticated: true,
+          isAdmin: false,
+          isAnonymous: true,
+          uid: user.uid,
+          email: null,
+          isLoading: false,
+          errorMessage:
+            '一般選手用の匿名セッションで接続中です。セッションを解除し、運営アカウントでログインしてください。',
+        });
+        return;
+      }
+
       try {
         // 【フールプルーフ強制突破】
         // 以下のUIDは問答無用で「管理者」として扱う（Firestoreの設定ミスやルールエラーをバイパス）
-        const SUPER_ADMIN_UID = 'p7lHcXpW3GRWhyikN4yPTReyto82';
         let isAdmin = user.uid === SUPER_ADMIN_UID;
 
-        // スーパー管理者以外のユーザー向けにFirestoreも一応確認する
+        // スーパー管理者以外のユーザー向けにFirestoreも確認する
         if (!isAdmin) {
           const userDoc = await getDoc(doc(db, 'users', user.uid));
           if (userDoc.exists()) {
@@ -63,6 +85,7 @@ export function subscribeAdminSession(
         callback({
           isAuthenticated: true,
           isAdmin,
+          isAnonymous: false,
           uid: user.uid,
           email: user.email,
           isLoading: false,
@@ -72,11 +95,12 @@ export function subscribeAdminSession(
         console.error('【権限取得エラー】（Firestoreルールの可能性）:', error);
 
         // エラーが発生した場合でも、スーパー管理者なら通すフェイルセーフ
-        const isSuperAdmin = user.uid === 'p7lHcXpW3GRWhyikN4yPTReyto82';
+        const isSuperAdmin = user.uid === SUPER_ADMIN_UID;
 
         callback({
           isAuthenticated: true,
           isAdmin: isSuperAdmin,
+          isAnonymous: false,
           uid: user.uid,
           email: user.email,
           isLoading: false,
@@ -87,6 +111,7 @@ export function subscribeAdminSession(
       callback({
         isAuthenticated: false,
         isAdmin: false,
+        isAnonymous: false,
         uid: null,
         email: null,
         isLoading: false,
@@ -123,7 +148,7 @@ export async function loginWithEmailPassword(email: string, pass: string) {
   }
 }
 
-// 修正: エラーとなっていた関数名を logout から logoutAdmin へ変更
+// コンポーネント連携エラー解消のため、ログアウト関数名を logoutAdmin に統一
 export async function logoutAdmin(): Promise<void> {
   if (!auth) return;
   try {
