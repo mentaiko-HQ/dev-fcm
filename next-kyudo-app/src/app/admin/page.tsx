@@ -16,6 +16,7 @@
  * 4. 本部進行管理 / 呼出通知トリガー (MatchControlPanel) ＆ 会場サイネージ専用コントロール
  *    - /signage 別タブ起動ボタン ＆ 投影用URLコピーボタン
  *    - 緊急アナウンス（テロップ）配信・定型プリセット・ワンクリック解除（matches.signageAnnouncement 更新）
+ *    - 大型モニターサイネージ遠隔操作パネル (SignageControlPanel)
  *    ※ステージ切替・順送り招集・3連モニターは重複防止のため MatchControlPanel に一本化。
  * 5. 競技記録員用 スコア入力コンソール (/admin/input 独立ページへの専用遷移セクション)
  * 6. 競射判定 / 順位確定 (TieBreakerRankPanel)
@@ -64,6 +65,7 @@ import {
 } from '@/types';
 import { ParticipantDataTable } from '@/components/admin/ParticipantDataTable';
 import { MatchControlPanel } from '@/components/admin/MatchControlPanel';
+import { SignageControlPanel } from '@/components/admin/SignageControlPanel';
 import { CSVImportScheduleWizard } from '@/components/admin/CSVImportScheduleWizard';
 import { EntryPeriodConfigPanel } from '@/components/admin/EntryPeriodConfigPanel';
 import { TieBreakerRankPanel } from '@/components/admin/TieBreakerRankPanel';
@@ -953,6 +955,9 @@ export default function AdminConsolePage() {
 
         {/* 既存の本部進行管理 / ステージ切替 / 順送り招集パネル（単一ソース） */}
         <MatchControlPanel matchId={tournamentConfig.matchId} />
+
+        {/* 大型モニターサイネージ遠隔操作パネル（表示モード・切替秒数） */}
+        <SignageControlPanel matchId={tournamentConfig.matchId} />
       </section>
 
       {/* 5. 競技記録員用 スコア入力コンソール（/admin/input 独立ページへの専用誘導セクション） */}
