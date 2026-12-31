@@ -6,7 +6,8 @@
  * - PC・タブレット端末での高効率操作に特化し、画面横幅100%（全幅展開）で表示。
  * - 【選手数無制限対応】ページネーション制限や上限カットを排除し、登録全選手を無制限に表示・個別修正。
  * - 参加選手属性（ゼッケン番号、氏名、ふりがな、所属団体、所作区分、称号・段位、配慮サポート希望、役員役割、役員シフト、備考）の確認・個別修正。
- * - 役員シフト3区分（午前＝第1S / 午後前半＝第2S / 午後後半＝第3S＋順位決定戦 / 終日 / 無し）の編成管理および、
+ * - 役員役割（見取・進行・的前・招集・記録・カメラマン・運営・無し）および
+ *   役員シフト3区分（午前＝第1S / 午後前半＝第2S / 午後後半＝第3S＋順位決定戦 / 終日 / 無し）の編成管理、
  *   旧2区分データ（午後のみ）の要再割当検知・絞り込みに対応。
  * - 各選手データのFirestore個別削除機能（確認モーダル・ローディング付き）。
  * - 申込担当者（代表者氏名、メールアドレス）の表示。
@@ -18,7 +19,7 @@
  * - 削除ボタン押下時に即座に削除せず、専用の確認モーダルを表示して選手名・ゼッケン番号を明示再確認。
  * - ゼッケン番号の重複をリアルタイムに検知し、重複時は警告表示とともに保存処理をブロック。
  * - 旧区分（午後のみ）は対象選手の行のみ選択肢表示とし、他選手への誤設定を物理的に防止。
- * - StaffDutyShiftType の型定義および sanitizeStaffDutyShift に厳格準拠。
+ * - StaffRoleType / StaffDutyShiftType の型定義および共通サニタイズ関数（sanitizeStaffRole / sanitizeStaffDutyShift）に厳格準拠。
  *
  * フェイルセーフ設計（障害時の安全縮退）:
  * - useRef による最新基準データ（originalParticipantsMapRef）の保持により、useEffectの依存関係を安定化しつつ、
@@ -59,6 +60,7 @@ import {
   STAFF_DUTY_SHIFT_DESCRIPTIONS,
   sanitizeStandOrder,
   sanitizeStandGroup,
+  sanitizeStaffRole,
   sanitizeStaffDutyShift,
   isLegacyStaffDutyShift,
 } from '@/types';
@@ -97,13 +99,14 @@ type SortKey =
 type SortDirection = 'asc' | 'desc';
 
 const ROLE_PRIORITY: Record<StaffRoleType, number> = {
-  進行: 1,
-  的前: 2,
-  招集: 3,
-  記録: 4,
-  カメラマン: 5,
-  運営: 6,
-  無し: 7,
+  見取: 1,
+  進行: 2,
+  的前: 3,
+  招集: 4,
+  記録: 5,
+  カメラマン: 6,
+  運営: 7,
+  無し: 8,
 };
 
 const SHIFT_PRIORITY: Record<StaffDutyShiftType, number> = {
@@ -233,7 +236,7 @@ export default function ParticipantsManagementPage() {
               raw.rankTitle === '段位は三段以下'
                 ? raw.rankTitle
                 : '段位は三段以下',
-            staffRole: raw.staffRole || '無し',
+            staffRole: sanitizeStaffRole(raw.staffRole),
             staffDutyShift: sanitizeStaffDutyShift(raw.staffDutyShift),
             checkInStatus: raw.checkInStatus || 'UNCHECKED',
             checkInAt: typeof raw.checkInAt === 'number' ? raw.checkInAt : null,
@@ -403,6 +406,7 @@ export default function ParticipantsManagementPage() {
         p.representativeName.toLowerCase().includes(term) ||
         p.representativeEmail.toLowerCase().includes(term) ||
         p.notes.toLowerCase().includes(term) ||
+        p.staffRole.toLowerCase().includes(term) ||
         p.staffDutyShift.toLowerCase().includes(term)
       );
     });
@@ -624,7 +628,7 @@ export default function ParticipantsManagementPage() {
             エントリー参加選手データ修正コンソール
           </h1>
           <p className="text-xs text-slate-500 font-medium">
-            選手名、ふりがな、所属団体、所作区分、称号・段位、配慮事項、役員シフト（午前・午後前半・午後後半［順位決定戦含む］・終日）、ゼッケン番号の修正および登録削除を行えます。（※立ち順編成は「/admin/check」で行います）
+            選手名、ふりがな、所属団体、所作区分、称号・段位、配慮事項、役員役割（見取含む）・シフト（午前・午後前半・午後後半［順位決定戦含む］・終日）、ゼッケン番号の修正および登録削除を行えます。（※立ち順編成は「/admin/check」で行います）
           </p>
         </div>
 
@@ -717,7 +721,7 @@ export default function ParticipantsManagementPage() {
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="選手名・ふりがな・所属・担当者名・メール・ゼッケン・シフト・備考で検索..."
+              placeholder="選手名・ふりがな・所属・担当者名・メール・ゼッケン・役割・シフト・備考で検索..."
               className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-slate-900 font-medium transition-colors"
             />
           </div>
@@ -1124,6 +1128,7 @@ export default function ParticipantsManagementPage() {
                         className="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-bold text-xs outline-none focus:bg-white focus:border-slate-900"
                       >
                         <option value="無し">役割: 無し</option>
+                        <option value="見取">見取</option>
                         <option value="進行">進行</option>
                         <option value="的前">的前</option>
                         <option value="招集">招集</option>
@@ -1153,7 +1158,9 @@ export default function ParticipantsManagementPage() {
                         <option value="無し">シフト無し</option>
                         <option value="午前">午前（第1S）</option>
                         <option value="午後前半">午後前半（第2S）</option>
-                        <option value="午後後半">午後後半（第3S＋競射）</option>
+                        <option value="午後後半">
+                          午後後半（第3S＋競射）
+                        </option>
                         <option value="終日">終日</option>
                         {isLegacyShift && (
                           <option value="午後のみ">午後のみ（要再割当）</option>

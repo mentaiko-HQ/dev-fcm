@@ -4,7 +4,7 @@
  * 役割:
  * - 大会参加者一覧および立順情報CSVの一括Firestore登録。
  * - テンプレートCSVダウンロード機能の提供。
- * - G列（所作）2種、H列（称号・段位）3種の全選択肢パターン（計6行）および
+ * - G列（所作）2種、H列（称号・段位）3種の全選択肢パターン、役員役割（「見取」含む）、および
  *   新3区分役員シフト（午前 / 午後前半 / 午後後半 / 終日 / 無し）を網羅したサンプルデータの出力。
  *
  * フールプルーフ設計（操作ミス・不正入力の入口遮断）:
@@ -13,8 +13,9 @@
  * - 既存エントリーが存在する場合は追記確認ダイアログを表示し、意図しない重複インポートを抑止。
  * - CSV内のゼッケン番号が既存データまたは同一CSV内で重複している場合、既存最大値 + 1 へ自動再採番。
  * - サンプルCSVにおいて、G列「所作（肌脱ぎ/襷掛け）」とH列「称号・段位（段位は三段以下/段位は四段以上/称号を取得している）」の
- *   全選択肢組み合わせ（2×3=6行）を提示し、表記揺れによるインポートエラーを未然に防止。
- * - sanitizeShosaType, sanitizeRankTitleType, sanitizeStaffDutyShift（@/types 共通定義）による厳格な入力値バリデーション。
+ *   全選択肢組み合わせおよび「見取」役割の記入例を提示し、表記揺れによるインポートエラーを未然に防止。
+ * - sanitizeShosaType, sanitizeRankTitleType, sanitizeStaffRole, sanitizeStaffDutyShift（@/types 共通定義）による厳格な入力値バリデーション。
+ * - 役員役割の表記揺れ（見取/見取り/看的/みとり）を '見取' へ正規化。
  * - 役員担当時間帯の表記揺れ（AM/午前/午前のみ、PM1/午後1/午後前半、PM2/午後2/午後後半、終日等）を正規化し、
  *   旧区分（PM/午後/午後のみ）は要再割当対象として '午後のみ' で安全に保持。
  * - CSVヘッダー行および列数の妥当性チェック。
@@ -38,6 +39,7 @@ import {
   StandRoundIndex,
   sanitizeRankTitleType,
   sanitizeShosaType,
+  sanitizeStaffRole,
   sanitizeStaffDutyShift,
 } from '@/types';
 import { Button } from '@/components/ui/button';
@@ -124,7 +126,7 @@ export function CSVImportScheduleWizard({
 
   /**
    * 【フールプルーフ】テンプレートとなるサンプルCSVファイルを生成してダウンロードする
-   * G列（所作: 2種）、H列（称号・段位: 3種）、および役員担当時間帯（午前/午後前半/午後後半/終日/無し）を網羅したサンプル行を出力。
+   * G列（所作: 2種）、H列（称号・段位: 3種）、役員役割（見取含む）、および役員担当時間帯（午前/午後前半/午後後半/終日/無し）を網羅したサンプル行を出力。
    */
   const handleDownloadSampleCSV = () => {
     const headers = [
@@ -146,7 +148,7 @@ export function CSVImportScheduleWizard({
       '備考',
     ];
 
-    // G列（所作 2種）× H列（称号・段位 3種）および役員シフト区分を網羅したサンプル行
+    // G列（所作 2種）× H列（称号・段位 3種）および役員役割（見取含む）・シフト区分を網羅したサンプル行
     const sampleRows = [
       [
         '1',
@@ -160,7 +162,7 @@ export function CSVImportScheduleWizard({
         '山田 太郎',
         '090-0000-0001',
         'yamada@example.com',
-        '進行',
+        '見取',
         '午前',
         '希望あり',
         '不要',
@@ -232,7 +234,7 @@ export function CSVImportScheduleWizard({
         '田中 花子',
         '090-0000-0003',
         'tanaka@example.com',
-        '運営',
+        '進行',
         '午前',
         '希望あり',
         '要サポート',
@@ -253,6 +255,24 @@ export function CSVImportScheduleWizard({
         '無し',
         '無し',
         '希望なし',
+        '不要',
+        '',
+      ],
+      [
+        '7',
+        '第2立',
+        '2番',
+        '伊藤 健一',
+        'いとう けんいち',
+        '博多弓道会',
+        '肌脱ぎ',
+        '段位は四段以上',
+        '渡辺 恵子',
+        '090-0000-0004',
+        'watanabe@example.com',
+        '運営',
+        '午後後半',
+        '希望あり',
         '不要',
         '',
       ],
@@ -332,8 +352,7 @@ export function CSVImportScheduleWizard({
             rawStandOrder >= 1 && rawStandOrder <= 5 ? rawStandOrder : 1
           ) as 1 | 2 | 3 | 4 | 5;
 
-          const rawBibStr =
-            rowData['ゼッケン番号']?.replace(/[^0-9]/g, '') || '';
+          const rawBibStr = rowData['ゼッケン番号']?.replace(/[^0-9]/g, '') || '';
           const parsedBib = rawBibStr ? Number(rawBibStr) : NaN;
 
           // 第1立・第2立の立グループ・立順設定
@@ -362,8 +381,7 @@ export function CSVImportScheduleWizard({
             representativePhone: rowData['代表者電話番号'] || '',
             representativeEmail: rowData['代表者メールアドレス'] || '',
             representativeOrganization: '',
-            staffRole:
-              (rowData['役員役割'] as Participant['staffRole']) || '無し',
+            staffRole: sanitizeStaffRole(rowData['役員役割'] || '無し'),
             staffDutyShift: sanitizeStaffDutyShift(
               rowData['役員担当時間帯'] || '無し',
             ),

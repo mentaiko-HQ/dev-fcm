@@ -29,6 +29,7 @@
  * - 競技記録員用スコア入力コンソールを /admin/input に分離し、記録スタッフが本部設定やデータリセットに誤って触れる事故を防止。
  * - 参加者データが0件（空配列）の場合はCSVエクスポートボタンを非活性化（disabled）し、空ファイルの出力を遮断。
  * - CSV出力時にダブルクォート、カンマ、改行を含む文字列をRFC 4180準拠でエスケープし、UTF-8 BOM（\uFEFF）を自動付加。
+ * - 役員役割・役員シフトの正規化は @/types の共通関数（sanitizeStaffRole / sanitizeStaffDutyShift）へ一本化し、役割追加時の欠落を防止。
  *
  * フェイルセーフ設計（事故後・対故障）:
  * - Firestore へのテロップ書き込みには setDoc(..., { merge: true }) を採用し、ドキュメント未作成時でも安全に反映。
@@ -54,7 +55,6 @@ import {
   Participant,
   TournamentConfig,
   ShosaType,
-  StaffRoleType,
   StandOrderIndex,
   ProgressStatus,
   RankTitleType,
@@ -62,6 +62,8 @@ import {
   CheckInStatus,
   sanitizeStandOrder,
   sanitizeStandGroup,
+  sanitizeStaffRole,
+  sanitizeStaffDutyShift,
 } from '@/types';
 import { ParticipantDataTable } from '@/components/admin/ParticipantDataTable';
 import { MatchControlPanel } from '@/components/admin/MatchControlPanel';
@@ -133,22 +135,6 @@ function sanitizeRankTitle(val: unknown): RankTitleType {
     return val;
   }
   return '段位は三段以下';
-}
-
-function sanitizeStaffRole(val: unknown): StaffRoleType {
-  const validRoles: StaffRoleType[] = [
-    '進行',
-    '的前',
-    '招集',
-    '記録',
-    'カメラマン',
-    '運営',
-    '無し',
-  ];
-  if (typeof val === 'string' && validRoles.includes(val as StaffRoleType)) {
-    return val as StaffRoleType;
-  }
-  return '無し';
 }
 
 function sanitizeProgressStatus(val: unknown): ProgressStatus {
@@ -303,7 +289,7 @@ export default function AdminConsolePage() {
               shosa: sanitizeShosa(raw.shosa),
               rankTitle: sanitizeRankTitle(raw.rankTitle),
               staffRole: sanitizeStaffRole(raw.staffRole),
-              staffDutyShift: raw.staffDutyShift || '無し',
+              staffDutyShift: sanitizeStaffDutyShift(raw.staffDutyShift),
               checkInStatus: sanitizeCheckInStatus(raw.checkInStatus),
               checkInAt:
                 typeof raw.checkInAt === 'number' ? raw.checkInAt : null,

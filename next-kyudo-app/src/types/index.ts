@@ -16,7 +16,7 @@
  * フールプルーフ設計:
  * - 射位インデックス（1〜5）、立インデックス（1〜3）をUnion型で制約。
  * - 競技形態、射数形式、競射形式をリテラルユニオン型で厳格に定義。
- * - 立番号・組番号・ステータス・役員シフトに対するサニタイズ関数により不正値を安全値へ強制補正。
+ * - 立番号・組番号・ステータス・役員役割・役員シフトに対するサニタイズ関数により不正値を安全値へ強制補正。
  * - 旧仕様の型参照との互換性を担保する型エイリアスを提供。
  *
  * フェイルセーフ設計:
@@ -51,6 +51,7 @@ export type RankTitleType =
 
 // 当日役員役割区分
 export type StaffRoleType =
+  | '見取'
   | '進行'
   | '的前'
   | '招集'
@@ -500,7 +501,18 @@ export function sanitizeRankTitleType(val: unknown): RankTitleType {
 }
 
 export function sanitizeStaffRole(val: unknown): StaffRoleType {
+  if (typeof val !== 'string') return '無し';
+  const normalized = val.trim().replace(/\s+/g, '');
+  if (
+    normalized === '見取' ||
+    normalized === '見取り' ||
+    normalized === '看的' ||
+    normalized === 'みとり'
+  ) {
+    return '見取';
+  }
   const validRoles: StaffRoleType[] = [
+    '見取',
     '進行',
     '的前',
     '招集',
@@ -509,8 +521,8 @@ export function sanitizeStaffRole(val: unknown): StaffRoleType {
     '運営',
     '無し',
   ];
-  if (typeof val === 'string' && validRoles.includes(val as StaffRoleType)) {
-    return val as StaffRoleType;
+  if (validRoles.includes(normalized as StaffRoleType)) {
+    return normalized as StaffRoleType;
   }
   return '無し';
 }
@@ -596,7 +608,7 @@ export function isCheckInStatus(val: unknown): val is CheckInStatus {
 
 export function sanitizeCheckInStatus(val: unknown): CheckInStatus {
   if (val === 'CHECKED_IN' || val === 'ABSENT' || val === 'UNCHECKED') {
-    return val;
+    return val as CheckInStatus;
   }
   return 'UNCHECKED';
 }
@@ -638,7 +650,7 @@ export function isQualificationStatus(
 
 export function sanitizeQualificationStatus(val: unknown): QualificationStatus {
   if (val === 'ACTIVE' || val === 'WITHDRAWN' || val === 'DISQUALIFIED') {
-    return val;
+    return val as QualificationStatus;
   }
   return 'ACTIVE';
 }
