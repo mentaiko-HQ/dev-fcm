@@ -6,6 +6,8 @@
  * - PC・タブレット端末での高効率操作に特化し、画面横幅100%（全幅展開）で表示。
  * - 【選手数無制限対応】ページネーション制限や上限カットを排除し、登録全選手を無制限に表示・個別修正。
  * - 参加選手属性（ゼッケン番号、氏名、ふりがな、所属団体、所作区分、称号・段位、配慮サポート希望、役員役割、役員シフト、備考）の確認・個別修正。
+ * - 役員シフト3区分（午前＝第1S / 午後前半＝第2S / 午後後半＝第3S＋順位決定戦 / 終日 / 無し）の編成管理および、
+ *   旧2区分データ（午後のみ）の要再割当検知・絞り込みに対応。
  * - 各選手データのFirestore個別削除機能（確認モーダル・ローディング付き）。
  * - 申込担当者（代表者氏名、メールアドレス）の表示。
  * - 組番号・立順（射位）の編集UIを排除し、誤操作による編成事故を防止（立順編成は /admin/check で実施）。
@@ -15,8 +17,8 @@
  * - アクティブな保存ボタン（未保存の変更）が1件でも存在する場合、全項目のソート操作を完全ロック（disabled）し、意図せぬ並び順変更による誤入力を防止。
  * - 削除ボタン押下時に即座に削除せず、専用の確認モーダルを表示して選手名・ゼッケン番号を明示再確認。
  * - ゼッケン番号の重複をリアルタイムに検知し、重複時は警告表示とともに保存処理をブロック。
- * - 各選手の保存処理・削除処理中はボタンを非活性化（disabled）およびスピナー表示し、多重送信を防止。
- * - StaffDutyShiftType の型定義に厳格準拠。
+ * - 旧区分（午後のみ）は対象選手の行のみ選択肢表示とし、他選手への誤設定を物理的に防止。
+ * - StaffDutyShiftType の型定義および sanitizeStaffDutyShift に厳格準拠。
  *
  * フェイルセーフ設計（障害時の安全縮退）:
  * - useRef による最新基準データ（originalParticipantsMapRef）の保持により、useEffectの依存関係を安定化しつつ、
@@ -54,8 +56,11 @@ import {
   ShosaType,
   RankTitleType,
   StandOrderIndex,
+  STAFF_DUTY_SHIFT_DESCRIPTIONS,
   sanitizeStandOrder,
   sanitizeStandGroup,
+  sanitizeStaffDutyShift,
+  isLegacyStaffDutyShift,
 } from '@/types';
 import { Button } from '@/components/ui/button';
 import {
@@ -102,10 +107,12 @@ const ROLE_PRIORITY: Record<StaffRoleType, number> = {
 };
 
 const SHIFT_PRIORITY: Record<StaffDutyShiftType, number> = {
-  午前のみ: 1,
-  午後のみ: 2,
-  終日: 3,
-  無し: 4,
+  午後のみ: 0,
+  午前: 1,
+  午後前半: 2,
+  午後後半: 3,
+  終日: 4,
+  無し: 5,
 };
 
 /**
@@ -138,12 +145,10 @@ export default function ParticipantsManagementPage() {
   const [participants, setParticipants] = useState<Participant[]>([]);
 
   // 基準データ管理（useRefで最新値を保持し、useEffectの依存関係を安定化）
-  const originalParticipantsMapRef = useRef<Map<string, Participant>>(
-    new Map(),
+  const originalParticipantsMapRef = useRef(new Map<string, Participant>());
+  const [originalParticipantsMap, setOriginalParticipantsMap] = useState(
+    () => new Map<string, Participant>(),
   );
-  const [originalParticipantsMap, setOriginalParticipantsMap] = useState<
-    Map<string, Participant>
-  >(new Map());
 
   const [isLoading, setIsLoading] = useState<boolean>(() => isDbReady);
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -157,6 +162,7 @@ export default function ParticipantsManagementPage() {
   );
 
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [onlyLegacyShift, setOnlyLegacyShift] = useState<boolean>(false);
   const [sortKey, setSortKey] = useState<SortKey>('bibNumber');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
 
@@ -228,13 +234,7 @@ export default function ParticipantsManagementPage() {
                 ? raw.rankTitle
                 : '段位は三段以下',
             staffRole: raw.staffRole || '無し',
-            staffDutyShift:
-              raw.staffDutyShift === '午前のみ' ||
-              raw.staffDutyShift === '午後のみ' ||
-              raw.staffDutyShift === '終日' ||
-              raw.staffDutyShift === '無し'
-                ? raw.staffDutyShift
-                : '無し',
+            staffDutyShift: sanitizeStaffDutyShift(raw.staffDutyShift),
             checkInStatus: raw.checkInStatus || 'UNCHECKED',
             checkInAt: typeof raw.checkInAt === 'number' ? raw.checkInAt : null,
             isStaffVolunteer: Boolean(raw.isStaffVolunteer),
@@ -252,7 +252,7 @@ export default function ParticipantsManagementPage() {
               ? raw.stand3_arrows
               : [],
             isHayaHit: Boolean(raw.isHayaHit),
-            isSokuchu: Boolean(raw.isSokuchu), // ★ここでプロパティを追加・マッピング
+            isSokuchu: Boolean(raw.isSokuchu),
             totalHits:
               typeof raw.totalHits === 'number'
                 ? raw.totalHits
@@ -369,9 +369,30 @@ export default function ParticipantsManagementPage() {
     return duplicates;
   }, [participants]);
 
+  // シフト区分別の人数集計（要再割当含む）
+  const shiftCounts = useMemo(() => {
+    const counts: Record<StaffDutyShiftType, number> = {
+      午前: 0,
+      午後前半: 0,
+      午後後半: 0,
+      終日: 0,
+      無し: 0,
+      午後のみ: 0,
+    };
+    participants.forEach((p) => {
+      counts[p.staffDutyShift] = (counts[p.staffDutyShift] || 0) + 1;
+    });
+    return counts;
+  }, [participants]);
+
+  const legacyShiftCount = shiftCounts['午後のみ'];
+
   // フィルタリングおよびソート（全件・無制限対象）
   const filteredAndSortedParticipants = useMemo(() => {
     const filtered = participants.filter((p) => {
+      if (onlyLegacyShift && !isLegacyStaffDutyShift(p.staffDutyShift)) {
+        return false;
+      }
       if (!searchTerm.trim()) return true;
       const term = searchTerm.trim().toLowerCase();
       return (
@@ -381,7 +402,8 @@ export default function ParticipantsManagementPage() {
         p.bibNumber.toString().includes(term) ||
         p.representativeName.toLowerCase().includes(term) ||
         p.representativeEmail.toLowerCase().includes(term) ||
-        p.notes.toLowerCase().includes(term)
+        p.notes.toLowerCase().includes(term) ||
+        p.staffDutyShift.toLowerCase().includes(term)
       );
     });
 
@@ -429,7 +451,7 @@ export default function ParticipantsManagementPage() {
     });
 
     return filtered;
-  }, [participants, searchTerm, sortKey, sortDirection]);
+  }, [participants, searchTerm, onlyLegacyShift, sortKey, sortDirection]);
 
   /**
    * ソート切り替えハンドラー（フールプルーフ: 未保存時は操作を遮断）
@@ -602,7 +624,7 @@ export default function ParticipantsManagementPage() {
             エントリー参加選手データ修正コンソール
           </h1>
           <p className="text-xs text-slate-500 font-medium">
-            選手名、ふりがな、所属団体、所作区分、称号・段位、配慮事項、役員シフト、ゼッケン番号の修正および登録削除を行えます。（※立ち順編成は「/admin/check」で行います）
+            選手名、ふりがな、所属団体、所作区分、称号・段位、配慮事項、役員シフト（午前・午後前半・午後後半［順位決定戦含む］・終日）、ゼッケン番号の修正および登録削除を行えます。（※立ち順編成は「/admin/check」で行います）
           </p>
         </div>
 
@@ -628,6 +650,38 @@ export default function ParticipantsManagementPage() {
         <div className="w-full p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs font-bold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
           <span>{errorMessage}</span>
+        </div>
+      )}
+
+      {legacyShiftCount > 0 && (
+        <div className="w-full p-4 bg-orange-50 border border-orange-300 rounded-xl text-orange-950 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold text-orange-900">
+                旧シフト区分「午後のみ（要再割当）」の選手が {legacyShiftCount}{' '}
+                名残っています
+              </p>
+              <p className="text-[11px] text-orange-800">
+                「午後前半（第2ステージ）」または「午後後半（第3ステージ＋順位決定戦）」へ振り替えて保存してください。
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setOnlyLegacyShift((prev) => !prev)}
+            className={`text-xs font-bold h-8 px-3 rounded-lg shrink-0 ${
+              onlyLegacyShift
+                ? 'bg-orange-600 text-white border-orange-600 hover:bg-orange-700'
+                : 'bg-white text-orange-900 border-orange-300 hover:bg-orange-100'
+            }`}
+          >
+            {onlyLegacyShift
+              ? '全選手表示に戻す'
+              : `要再割当のみ表示 (${legacyShiftCount}名)`}
+          </Button>
         </div>
       )}
 
@@ -663,17 +717,38 @@ export default function ParticipantsManagementPage() {
               type="text"
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="選手名・ふりがな・所属・担当者名・メール・ゼッケン・備考で検索..."
+              placeholder="選手名・ふりがな・所属・担当者名・メール・ゼッケン・シフト・備考で検索..."
               className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 placeholder:text-slate-400 outline-none focus:bg-white focus:border-slate-900 font-medium transition-colors"
             />
           </div>
-          <span className="text-[11px] font-mono text-slate-500 shrink-0">
-            表示件数:{' '}
-            <strong className="text-slate-900 font-bold">
-              {filteredAndSortedParticipants.length}
-            </strong>{' '}
-            / {participants.length} 名
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+              <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200">
+                午前: {shiftCounts['午前']}名
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-900 border border-sky-200">
+                午後前半: {shiftCounts['午後前半']}名
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-900 border border-indigo-200">
+                午後後半: {shiftCounts['午後後半']}名
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 border border-slate-200">
+                終日: {shiftCounts['終日']}名
+              </span>
+              {legacyShiftCount > 0 && (
+                <span className="px-2 py-0.5 rounded-md bg-orange-100 text-orange-900 border border-orange-300">
+                  要再割当: {legacyShiftCount}名
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-mono text-slate-500 shrink-0">
+              表示件数:{' '}
+              <strong className="text-slate-900 font-bold">
+                {filteredAndSortedParticipants.length}
+              </strong>{' '}
+              / {participants.length} 名
+            </span>
+          </div>
         </div>
 
         <div className="space-y-2">
@@ -868,6 +943,7 @@ export default function ParticipantsManagementPage() {
             const isDeleting = deletingId === p.id;
             const isDuplicate = duplicateBibNumbers.has(p.bibNumber);
             const isDirty = checkIsDirty(p);
+            const isLegacyShift = isLegacyStaffDutyShift(p.staffDutyShift);
 
             return (
               <div
@@ -877,7 +953,9 @@ export default function ParticipantsManagementPage() {
                     ? 'border-red-400 bg-red-50/20'
                     : isDirty
                       ? 'border-amber-400/90 ring-1 ring-amber-300/60 bg-amber-50/10'
-                      : 'border-slate-200/80'
+                      : isLegacyShift
+                        ? 'border-orange-300 bg-orange-50/20'
+                        : 'border-slate-200/80'
                 }`}
               >
                 <div className="flex flex-col items-center justify-start shrink-0 pt-1 min-w-[130px] border-b xl:border-b-0 xl:border-r border-slate-100 pb-3 xl:pb-0 xl:pr-4">
@@ -1025,8 +1103,13 @@ export default function ParticipantsManagementPage() {
                   </div>
 
                   <div className="space-y-1">
-                    <label className="text-[10px] text-slate-500 font-bold block">
-                      役員役割 / シフト
+                    <label className="text-[10px] text-slate-500 font-bold flex items-center justify-between gap-1">
+                      <span>役員役割 / シフト</span>
+                      {isLegacyShift && (
+                        <span className="text-[9px] font-black text-orange-700 bg-orange-100 border border-orange-300 px-1.5 py-0.2 rounded">
+                          要再割当
+                        </span>
+                      )}
                     </label>
                     <div className="grid grid-cols-2 gap-1.5">
                       <select
@@ -1051,6 +1134,9 @@ export default function ParticipantsManagementPage() {
 
                       <select
                         value={p.staffDutyShift}
+                        title={
+                          STAFF_DUTY_SHIFT_DESCRIPTIONS[p.staffDutyShift] ?? ''
+                        }
                         onChange={(e) =>
                           handleChangeSelectField(
                             p.id,
@@ -1058,12 +1144,20 @@ export default function ParticipantsManagementPage() {
                             e.target.value as StaffDutyShiftType,
                           )
                         }
-                        className="w-full p-2 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 font-bold text-xs outline-none focus:bg-white focus:border-slate-900"
+                        className={`w-full p-2 rounded-lg font-bold text-xs outline-none transition-colors ${
+                          isLegacyShift
+                            ? 'bg-orange-50 border-2 border-orange-400 text-orange-950 focus:bg-white focus:border-orange-600'
+                            : 'bg-slate-50 border border-slate-300 text-slate-900 focus:bg-white focus:border-slate-900'
+                        }`}
                       >
                         <option value="無し">シフト無し</option>
-                        <option value="午前のみ">午前のみ</option>
-                        <option value="午後のみ">午後のみ</option>
+                        <option value="午前">午前（第1S）</option>
+                        <option value="午後前半">午後前半（第2S）</option>
+                        <option value="午後後半">午後後半（第3S＋競射）</option>
                         <option value="終日">終日</option>
+                        {isLegacyShift && (
+                          <option value="午後のみ">午後のみ（要再割当）</option>
+                        )}
                       </select>
                     </div>
                   </div>

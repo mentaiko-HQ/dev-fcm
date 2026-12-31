@@ -3,6 +3,8 @@
  * /entry パスに対応するページコンポーネント。
  * エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
  * 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
+ * 役員シフト（staffDutyShift）もエントリー時点では '無し' とし、
+ * 大会運営本部（/admin/participants）にて「午前／午後前半／午後後半／終日」へ割り当てる。
  * Firestoreへの一括バッチ登録後、Next.js API Route（/api/email/send-confirmation）経由でResend確認メールを送信する。
  *
  * レイアウト構成:
@@ -292,7 +294,7 @@ export default function EntryFormPage() {
             shosa: player.shosa,
             rankTitle: sanitizeRankTitle(player.rankTitle),
             staffRole: player.isStaffVolunteer ? '運営' : '無し',
-            staffDutyShift: player.isStaffVolunteer ? '午前のみ' : '無し',
+            staffDutyShift: '無し',
             checkInStatus: 'UNCHECKED',
             checkInAt: null,
             isStaffVolunteer: player.isStaffVolunteer,
@@ -823,13 +825,13 @@ export default function EntryFormPage() {
                         />
                         <div className="space-y-1">
                           <span className="font-bold text-amber-950 text-xs">
-                            大会運営スタッフ（半日）の協力が可能
+                            大会運営スタッフ（1区分）の協力が可能
                           </span>
                           <p className="text-[11px] text-amber-900 leading-relaxed">
-                            可能の方には当日午前（AM）または午後（PM）のいずれか半日、競技運営業務のご協力を依頼させていただきます。
+                            可能の方には当日「午前（第1ステージ）」「午後前半（第2ステージ）」「午後後半（第3ステージ・順位決定戦）」のいずれか1区分、競技運営業務のご協力を依頼させていただきます。
                           </p>
                           <p className="text-[11px] text-amber-900 leading-relaxed">
-                            担当業務は、進行・的前・招集・記録・運営などです。運営委員会がお役目を設定させていただきます。
+                            担当業務は、進行・的前・招集・記録・運営などです。運営委員会がお役目・担当区分を設定させていただきます。
                           </p>
                           <p className="text-[11px] text-amber-800 leading-relaxed">
                             各係は複数名体制で担当するため、初めての方でも安心してご参加いただけます。ご所属の地区や道場における射会運営の実践練習としてもぜひご活用ください。

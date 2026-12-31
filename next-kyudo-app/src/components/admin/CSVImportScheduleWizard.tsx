@@ -4,7 +4,8 @@
  * 役割:
  * - 大会参加者一覧および立順情報CSVの一括Firestore登録。
  * - テンプレートCSVダウンロード機能の提供。
- * - G列（所作）2種、H列（称号・段位）3種の全選択肢パターン（計6行）を網羅したサンプルデータの出力。
+ * - G列（所作）2種、H列（称号・段位）3種の全選択肢パターン（計6行）および
+ *   新3区分役員シフト（午前 / 午後前半 / 午後後半 / 終日 / 無し）を網羅したサンプルデータの出力。
  *
  * フールプルーフ設計（操作ミス・不正入力の入口遮断）:
  * - ドキュメントIDは `player_${idx + 1}` の固定連番を廃止し、記号なし・小文字英数字の一意IDを発行。
@@ -13,8 +14,9 @@
  * - CSV内のゼッケン番号が既存データまたは同一CSV内で重複している場合、既存最大値 + 1 へ自動再採番。
  * - サンプルCSVにおいて、G列「所作（肌脱ぎ/襷掛け）」とH列「称号・段位（段位は三段以下/段位は四段以上/称号を取得している）」の
  *   全選択肢組み合わせ（2×3=6行）を提示し、表記揺れによるインポートエラーを未然に防止。
- * - sanitizeShosaType, sanitizeRankTitleType, sanitizeStaffDutyShift による厳格な入力値バリデーション。
- * - 役員担当時間帯の表記揺れ（AM/PM/午前/午後/午前のみ/午後のみ）を '午前のみ' | '午後のみ' | '終日' | '無し' へ正規化。
+ * - sanitizeShosaType, sanitizeRankTitleType, sanitizeStaffDutyShift（@/types 共通定義）による厳格な入力値バリデーション。
+ * - 役員担当時間帯の表記揺れ（AM/午前/午前のみ、PM1/午後1/午後前半、PM2/午後2/午後後半、終日等）を正規化し、
+ *   旧区分（PM/午後/午後のみ）は要再割当対象として '午後のみ' で安全に保持。
  * - CSVヘッダー行および列数の妥当性チェック。
  * - 処理実行中の二重送信防止（isProcessing によるボタン非活性化とスピナー表示）。
  *
@@ -33,10 +35,10 @@ import { collection, doc, getDocs, writeBatch } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
 import { Participant } from '@/types/participant';
 import {
-  StaffDutyShiftType,
   StandRoundIndex,
   sanitizeRankTitleType,
   sanitizeShosaType,
+  sanitizeStaffDutyShift,
 } from '@/types';
 import { Button } from '@/components/ui/button';
 import {
@@ -121,26 +123,8 @@ export function CSVImportScheduleWizard({
   };
 
   /**
-   * 【フールプルーフ】役員担当時間帯の文字列を正しい型（StaffDutyShiftType）に安全に変換
-   * 表記揺れ（AM, PM, 午前, 午後, 午前のみ, 午後のみ）を吸収し、定義された型に安全にマッピング
-   */
-  const sanitizeStaffDutyShift = (val: string): StaffDutyShiftType => {
-    const trimmed = val.trim();
-    if (trimmed === 'AM' || trimmed === '午前' || trimmed === '午前のみ') {
-      return '午前のみ';
-    }
-    if (trimmed === 'PM' || trimmed === '午後' || trimmed === '午後のみ') {
-      return '午後のみ';
-    }
-    if (trimmed === '終日') {
-      return '終日';
-    }
-    return '無し';
-  };
-
-  /**
    * 【フールプルーフ】テンプレートとなるサンプルCSVファイルを生成してダウンロードする
-   * G列（所作: 2種）およびH列（称号・段位: 3種）の全選択肢（計6パターン）を網羅したサンプル行を出力。
+   * G列（所作: 2種）、H列（称号・段位: 3種）、および役員担当時間帯（午前/午後前半/午後後半/終日/無し）を網羅したサンプル行を出力。
    */
   const handleDownloadSampleCSV = () => {
     const headers = [
@@ -162,7 +146,7 @@ export function CSVImportScheduleWizard({
       '備考',
     ];
 
-    // G列（所作 2種）× H列（称号・段位 3種）の全パターンを網羅したサンプル行
+    // G列（所作 2種）× H列（称号・段位 3種）および役員シフト区分を網羅したサンプル行
     const sampleRows = [
       [
         '1',
@@ -177,7 +161,7 @@ export function CSVImportScheduleWizard({
         '090-0000-0001',
         'yamada@example.com',
         '進行',
-        '午前のみ',
+        '午前',
         '希望あり',
         '不要',
         '特記事項なし',
@@ -195,7 +179,7 @@ export function CSVImportScheduleWizard({
         '090-0000-0001',
         'yamada@example.com',
         '的前',
-        '午後のみ',
+        '午後前半',
         '希望あり',
         '不要',
         '',
@@ -231,7 +215,7 @@ export function CSVImportScheduleWizard({
         '090-0000-0003',
         'tanaka@example.com',
         '招集',
-        '午前のみ',
+        '午後後半',
         '希望あり',
         '不要',
         '',
@@ -249,7 +233,7 @@ export function CSVImportScheduleWizard({
         '090-0000-0003',
         'tanaka@example.com',
         '運営',
-        '午後のみ',
+        '午前',
         '希望あり',
         '要サポート',
         '介添え希望',
@@ -348,7 +332,8 @@ export function CSVImportScheduleWizard({
             rawStandOrder >= 1 && rawStandOrder <= 5 ? rawStandOrder : 1
           ) as 1 | 2 | 3 | 4 | 5;
 
-          const rawBibStr = rowData['ゼッケン番号']?.replace(/[^0-9]/g, '') || '';
+          const rawBibStr =
+            rowData['ゼッケン番号']?.replace(/[^0-9]/g, '') || '';
           const parsedBib = rawBibStr ? Number(rawBibStr) : NaN;
 
           // 第1立・第2立の立グループ・立順設定

@@ -6,10 +6,17 @@
  * - 1組 = 2立 = 選手10名（第1立・第2立 → 第1組、第3立・第4立 → 第2組...）
  * - 人数制限: 完全無制限（登録選手数に応じて立数・組数を動的算出）
  *
+ * 役員シフト区分仕様（パターンA：ステージ区切り）:
+ * - 午前: 第1ステージ（午前・一手2射）
+ * - 午後前半: 第2ステージ（午後・一手2射）
+ * - 午後後半: 第3ステージ（午後・四矢4射）＋ 順位決定戦（射詰・遠近競射）
+ * - 終日: 全ステージ・順位決定戦を通し担当
+ * - 午後のみ: 旧2区分データの移行用（要再割当として一時維持）
+ *
  * フールプルーフ設計:
  * - 射位インデックス（1〜5）、立インデックス（1〜3）をUnion型で制約。
  * - 競技形態、射数形式、競射形式をリテラルユニオン型で厳格に定義。
- * - 立番号・組番号・ステータス等に対するサニタイズ関数により不正値を安全値へ強制補正。
+ * - 立番号・組番号・ステータス・役員シフトに対するサニタイズ関数により不正値を安全値へ強制補正。
  * - 旧仕様の型参照との互換性を担保する型エイリアスを提供。
  *
  * フェイルセーフ設計:
@@ -52,8 +59,31 @@ export type StaffRoleType =
   | '運営'
   | '無し';
 
-// 当日役員シフト区分
-export type StaffDutyShiftType = '午前のみ' | '午後のみ' | '終日' | '無し';
+// 当日役員シフト区分（'午後のみ' は旧データ再割当完了まで一時維持）
+export type StaffDutyShiftType =
+  | '午前'
+  | '午後前半'
+  | '午後後半'
+  | '終日'
+  | '無し'
+  | '午後のみ';
+
+// 新規割当用の有効シフト一覧（旧 '午後のみ' を除外）
+export const ACTIVE_STAFF_DUTY_SHIFTS: readonly Exclude<
+  StaffDutyShiftType,
+  '午後のみ'
+>[] = ['無し', '午前', '午後前半', '午後後半', '終日'] as const;
+
+// 各シフト区分の担当範囲ラベル（パターンA：ステージ区切り）
+export const STAFF_DUTY_SHIFT_DESCRIPTIONS: Record<StaffDutyShiftType, string> =
+  {
+    午前: '第1ステージ（午前・一手）',
+    午後前半: '第2ステージ（午後・一手）',
+    午後後半: '第3ステージ（午後・四矢）＋順位決定戦',
+    終日: '全ステージ＋順位決定戦',
+    無し: '担当なし',
+    午後のみ: '旧区分（午後前半／午後後半へ要再割当）',
+  };
 
 // 立ち順・射位（1: 大前, 2: 二的, 3: 中, 4: 落前, 5: 落）
 export type StandOrderIndex = 1 | 2 | 3 | 4 | 5;
@@ -485,13 +515,88 @@ export function sanitizeStaffRole(val: unknown): StaffRoleType {
   return '無し';
 }
 
+export function isStaffDutyShiftType(val: unknown): val is StaffDutyShiftType {
+  return (
+    val === '午前' ||
+    val === '午後前半' ||
+    val === '午後後半' ||
+    val === '終日' ||
+    val === '無し' ||
+    val === '午後のみ'
+  );
+}
+
+export function isLegacyStaffDutyShift(val: unknown): boolean {
+  return val === '午後のみ';
+}
+
+/**
+ * 役員シフト文字列のサニタイズ（表記揺れ吸収＋方針1後方互換）
+ * - 旧 '午前のみ' / 'AM' → '午前' へ正規化
+ * - '午後前半' / '午後(前半)' / '午後1' / 'PM1' → '午後前半'
+ * - '午後後半' / '午後(後半)' / '午後2' / 'PM2' → '午後後半'
+ * - 旧 '午後のみ' / '午後' / 'PM' → '午後のみ'（要再割当として一時維持）
+ * - '終日' / '全日' / 'ALL' → '終日'
+ */
+export function sanitizeStaffDutyShift(val: unknown): StaffDutyShiftType {
+  if (typeof val !== 'string') return '無し';
+  const normalized = val.trim().replace(/\s+/g, '');
+  if (!normalized || normalized === '無し' || normalized === 'なし') {
+    return '無し';
+  }
+  const upper = normalized.toUpperCase();
+
+  if (
+    normalized === '午前' ||
+    normalized === '午前のみ' ||
+    upper === 'AM' ||
+    normalized === '第1ステージ'
+  ) {
+    return '午前';
+  }
+
+  if (
+    normalized === '午後前半' ||
+    normalized === '午後(前半)' ||
+    normalized === '午後（前半）' ||
+    normalized === '午後1' ||
+    normalized === '午後１' ||
+    upper === 'PM1' ||
+    normalized === '第2ステージ'
+  ) {
+    return '午後前半';
+  }
+
+  if (
+    normalized === '午後後半' ||
+    normalized === '午後(後半)' ||
+    normalized === '午後（後半）' ||
+    normalized === '午後2' ||
+    normalized === '午後２' ||
+    upper === 'PM2' ||
+    normalized === '第3ステージ'
+  ) {
+    return '午後後半';
+  }
+
+  if (normalized === '午後のみ' || normalized === '午後' || upper === 'PM') {
+    return '午後のみ';
+  }
+
+  if (normalized === '終日' || normalized === '全日' || upper === 'ALL') {
+    return '終日';
+  }
+
+  return '無し';
+}
+
 export function isCheckInStatus(val: unknown): val is CheckInStatus {
   return val === 'CHECKED_IN' || val === 'ABSENT' || val === 'UNCHECKED';
 }
 
 export function sanitizeCheckInStatus(val: unknown): CheckInStatus {
   if (val === 'CHECKED_IN' || val === 'ABSENT' || val === 'UNCHECKED') {
-    return val as CheckInStatus;
+    return val;
   }
   return 'UNCHECKED';
 }
@@ -533,7 +638,7 @@ export function isQualificationStatus(
 
 export function sanitizeQualificationStatus(val: unknown): QualificationStatus {
   if (val === 'ACTIVE' || val === 'WITHDRAWN' || val === 'DISQUALIFIED') {
-    return val as QualificationStatus;
+    return val;
   }
   return 'ACTIVE';
 }
