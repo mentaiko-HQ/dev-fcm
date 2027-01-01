@@ -8,6 +8,7 @@
  * - 構成案A：3シフト区分（午前＝第1S / 午後前半＝第2S / 午後後半＝第3S＋順位決定戦）それぞれへ
  *   独立した役員役割（見取・進行・的前・招集・記録・カメラマン・運営・無し）を割り当て。
  * - 上部に 7役割 × 3シフト 充足人数マトリクス（画面上の目標人数調整・セルクリック絞り込み・近接組警告付き）を表示。
+ * - ヘッダーおよびマトリクス右上から /admin/staff-sheet（印刷・PDF出力専用画面）を別タブで起動可能。
  * - 各選手カードに午前・午後の立順（第N組・第M立・K番）を読み取り専用で併記し、立順衝突を見ながら編成可能。
  * - クイックフィルタ（協力希望者のみ / 3区分未割当のみ / 旧「午後のみ」要再割当のみ）を搭載。
  * - 各選手データのFirestore個別削除機能（確認モーダル・ローディング付き）。
@@ -54,7 +55,6 @@ import {
   StandRoundIndex,
   StaffRoleType,
   ActiveStaffRoleType,
-  StaffDutyShiftType,
   StaffShiftSlotKey,
   StaffShiftRoles,
   StaffShiftTargetMap,
@@ -103,6 +103,8 @@ import {
   RotateCcw,
   Filter,
   UserCheck,
+  Printer,
+  ExternalLink,
 } from 'lucide-react';
 
 type SortKey =
@@ -245,6 +247,13 @@ export default function ParticipantsManagementPage() {
       ? 'Firebaseデータベースに接続されていません。設定を確認してください。'
       : '',
   );
+
+  /**
+   * 役員シフト表（印刷・PDF出力専用画面）を別タブで開く
+   */
+  const handleOpenStaffSheet = useCallback(() => {
+    window.open('/admin/staff-sheet', '_blank', 'noopener,noreferrer');
+  }, []);
 
   // Firestore entries コレクションのリアルタイム同期（全件・無制限）
   useEffect(() => {
@@ -939,15 +948,28 @@ export default function ParticipantsManagementPage() {
           </p>
         </div>
 
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => router.push('/admin')}
-          className="text-xs bg-white border-slate-200 text-slate-700 hover:bg-slate-50 font-bold self-start md:self-auto h-9"
-        >
-          <ArrowLeft className="w-3.5 h-3.5 mr-1" />
-          本部ダッシュボードへ戻る
-        </Button>
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          <Button
+            type="button"
+            onClick={handleOpenStaffSheet}
+            className="text-xs bg-slate-900 hover:bg-slate-800 text-white font-bold h-9 px-3.5 rounded-xl shadow-xs"
+            title="会場掲示・配布用の役員シフト表（/admin/staff-sheet）を別タブで開きます"
+          >
+            <Printer className="w-3.5 h-3.5 mr-1.5 text-amber-400" />
+            シフト表印刷・PDF
+            <ExternalLink className="w-3 h-3 ml-1" />
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => router.push('/admin')}
+            className="text-xs bg-white border-slate-200 text-slate-700 hover:bg-slate-50 font-bold h-9"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 mr-1" />
+            本部ダッシュボードへ戻る
+          </Button>
+        </div>
       </div>
 
       {/* 通知バナー群 */}
@@ -1038,6 +1060,18 @@ export default function ParticipantsManagementPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={handleOpenStaffSheet}
+              className="text-xs h-8 px-3 font-bold border-slate-300 text-slate-800 hover:bg-slate-50 rounded-lg"
+              title="現在の編成内容でシフト表（印刷・PDF用）を別タブで開きます"
+            >
+              <Printer className="w-3.5 h-3.5 mr-1 text-slate-600" />
+              シフト表印刷・PDF
+              <ExternalLink className="w-3 h-3 ml-1 text-slate-500" />
+            </Button>
             {isEditingTargets && (
               <Button
                 type="button"

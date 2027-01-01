@@ -10,6 +10,7 @@
  *
  * 役割:
  * - PC・タブレット端末に特化し、横幅制約（max-w）を解除して画面幅いっぱい（w-full）に情報を一覧表示。
+ * - ヘッダーから /signage・/admin/input・/admin/check・/admin/participants・/admin/staff-sheet（別タブ）へ直接遷移。
  * 1. エントリー受付期間・状態管理 (EntryPeriodConfigPanel)
  * 2. 名簿取り込み / 立ちグループ編成 (CSVImportScheduleWizard)
  * 3. 表彰・成績サマリー (AwardSummaryCard)
@@ -93,6 +94,7 @@ import {
   X,
   Radio,
   Loader2,
+  Printer,
 } from 'lucide-react';
 import { AdminAuthStatusBadge } from '@/components/admin/AdminAuthStatusBadge';
 
@@ -377,6 +379,13 @@ export default function AdminConsolePage() {
    */
   const handleOpenSignage = useCallback(() => {
     window.open('/signage', '_blank', 'noopener,noreferrer');
+  }, []);
+
+  /**
+   * 役員シフト表（印刷・PDF出力専用画面）を別タブで開く
+   */
+  const handleOpenStaffSheet = useCallback(() => {
+    window.open('/admin/staff-sheet', '_blank', 'noopener,noreferrer');
   }, []);
 
   /**
@@ -744,6 +753,18 @@ export default function AdminConsolePage() {
             <UserCog className="w-3.5 h-3.5 mr-1 text-amber-400" />
             選手・役員編成
             <ArrowRight className="w-3 h-3 ml-1" />
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            onClick={handleOpenStaffSheet}
+            className="bg-white hover:bg-slate-50 border-slate-300 text-slate-800 font-bold text-xs h-9 px-3.5 rounded-xl shadow-2xs"
+            title="会場掲示・配布用の役員シフト表（/admin/staff-sheet）を別タブで開きます"
+          >
+            <Printer className="w-3.5 h-3.5 mr-1 text-slate-600" />
+            シフト表印刷・PDF
+            <ExternalLink className="w-3 h-3 ml-1 text-slate-500" />
           </Button>
         </div>
       </header>
