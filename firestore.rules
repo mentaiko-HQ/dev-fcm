@@ -5,7 +5,7 @@
  * - データベースへの不正アクセスや意図しないデータ破壊をサーバーサイドで防ぐ（フェイルセーフ）。
  * - auth.ts（SUPER_ADMIN_UID / users.{uid}.role / isAdmin）と権限判定を完全同期し、匿名選手と運営管理者を厳密に分離。
  * - users/{userId} への本人書き込み時に role / isAdmin の改ざん（権限昇格）を遮断。
- * - isValidEntryUpdate() により、entries 更新時の許可フィールド（isSokuchu 含む）および射位構造を検証。
+ * - isValidEntryUpdate() により、entries 更新時の許可フィールド（isSokuchu / staffShiftRoles 含む）および射位・シフト構造を検証。
  */
 
 rules_version = '2';
@@ -71,12 +71,29 @@ service cloud.firestore {
              (!('groupNumber' in data) || data.groupNumber == null || (data.groupNumber is int && data.groupNumber >= 1));
     }
 
-    // 8. エントリー更新バリデーション（許可フィールドのみ更新可）
+    // 8. 役員役割（StaffRoleType）値バリデーション
+    function isValidStaffRoleValue(val) {
+      return val in ['見取', '進行', '的前', '招集', '記録', 'カメラマン', '運営', '無し'];
+    }
+
+    // 9. シフト別役員役割（staffShiftRoles）構造バリデーション
+    function isValidStaffShiftRoles() {
+      let data = request.resource.data;
+      return !('staffShiftRoles' in data) || (
+        data.staffShiftRoles is map &&
+        data.staffShiftRoles.keys().hasOnly(['morning', 'afternoonFirst', 'afternoonSecond']) &&
+        (!('morning' in data.staffShiftRoles) || isValidStaffRoleValue(data.staffShiftRoles.morning)) &&
+        (!('afternoonFirst' in data.staffShiftRoles) || isValidStaffRoleValue(data.staffShiftRoles.afternoonFirst)) &&
+        (!('afternoonSecond' in data.staffShiftRoles) || isValidStaffRoleValue(data.staffShiftRoles.afternoonSecond))
+      );
+    }
+
+    // 10. エントリー更新バリデーション（許可フィールドのみ更新可）
     function isValidEntryUpdate() {
       return request.resource.data.diff(resource.data).affectedKeys()
         .hasOnly([
           'name', 'nameKana', 'organization', 'shosa', 'rankTitle',
-          'needsSupport', 'isStaffVolunteer', 'staffRole', 'staffDutyShift', 'notes',
+          'needsSupport', 'isStaffVolunteer', 'staffRole', 'staffDutyShift', 'staffShiftRoles', 'notes',
           'representativeName', 'representativeEmail', 'representativePhone', 'representativeOrganization',
           'isPaid', 'paidAt', 'bibNumber', 'standAssignments',
           'standNumber', 'groupNumber', 'standGroup', 'standOrder',
@@ -86,7 +103,7 @@ service cloud.firestore {
           'isHayaHit', 'isSokuchu', 'totalHits', 'totalShots', 'isPerfect',
           'enkinRank', 'finalRank',
           'qrSentStatus', 'qrSentAt', 'qrSentError', 'updatedAt'
-        ]) && isValidStandStructure();
+        ]) && isValidStandStructure() && isValidStaffShiftRoles();
     }
 
     // ==========================================

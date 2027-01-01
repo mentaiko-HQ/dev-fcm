@@ -21,7 +21,7 @@
  * 5. 競技記録員用 スコア入力コンソール (/admin/input 独立ページへの専用遷移セクション)
  * 6. 競射判定 / 順位確定 (TieBreakerRankPanel)
  * 7. 参加者一覧 / 進行状況管理テーブル (ParticipantDataTable)
- *    - 参加選手全データCSVエクスポート機能（UTF-8 BOM付き・Excel文字化け防止）
+ *    - 参加選手全データCSVエクスポート機能（構成案A：午前役割・午後前半役割・午後後半役割の3列含む／UTF-8 BOM付き）
  * 8. データベース初期化・データリセット管理 (DataResetPanel)
  *
  * フールプルーフ設計（事故前・対人間）:
@@ -29,7 +29,7 @@
  * - 競技記録員用スコア入力コンソールを /admin/input に分離し、記録スタッフが本部設定やデータリセットに誤って触れる事故を防止。
  * - 参加者データが0件（空配列）の場合はCSVエクスポートボタンを非活性化（disabled）し、空ファイルの出力を遮断。
  * - CSV出力時にダブルクォート、カンマ、改行を含む文字列をRFC 4180準拠でエスケープし、UTF-8 BOM（\uFEFF）を自動付加。
- * - 役員役割・役員シフトの正規化は @/types の共通関数（sanitizeStaffRole / sanitizeStaffDutyShift）へ一本化し、役割追加時の欠落を防止。
+ * - 役員役割・役員シフト・シフト別役割の正規化は @/types の共通関数へ一本化し、役割追加時の欠落を防止。
  *
  * フェイルセーフ設計（事故後・対故障）:
  * - Firestore へのテロップ書き込みには setDoc(..., { merge: true }) を採用し、ドキュメント未作成時でも安全に反映。
@@ -64,6 +64,7 @@ import {
   sanitizeStandGroup,
   sanitizeStaffRole,
   sanitizeStaffDutyShift,
+  resolveStaffShiftRoles,
 } from '@/types';
 import { ParticipantDataTable } from '@/components/admin/ParticipantDataTable';
 import { MatchControlPanel } from '@/components/admin/MatchControlPanel';
@@ -276,6 +277,12 @@ export default function AdminConsolePage() {
               },
             };
 
+            const resolvedShiftRoles = resolveStaffShiftRoles(
+              raw.staffShiftRoles,
+              raw.staffRole,
+              raw.staffDutyShift,
+            );
+
             loaded.push({
               id: docSnap.id,
               bibNumber:
@@ -290,6 +297,7 @@ export default function AdminConsolePage() {
               rankTitle: sanitizeRankTitle(raw.rankTitle),
               staffRole: sanitizeStaffRole(raw.staffRole),
               staffDutyShift: sanitizeStaffDutyShift(raw.staffDutyShift),
+              staffShiftRoles: resolvedShiftRoles,
               checkInStatus: sanitizeCheckInStatus(raw.checkInStatus),
               checkInAt:
                 typeof raw.checkInAt === 'number' ? raw.checkInAt : null,
@@ -516,7 +524,7 @@ export default function AdminConsolePage() {
   /**
    * 【CSVエクスポートハンドラー】
    * UTF-8 BOM付きCSVファイルを生成しブラウザ経由でダウンロード。
-   * 回次表記を「第1ステージ」「第2ステージ」「第3ステージ」へ更新。
+   * 構成案Aの3区分役割（午前役割・午後前半役割・午後後半役割）を出力。
    */
   const handleExportCsv = useCallback(() => {
     setExportError(null);
@@ -536,6 +544,9 @@ export default function AdminConsolePage() {
         '称号段位',
         '役員役割',
         '役員シフト',
+        '午前役割',
+        '午後前半役割',
+        '午後後半役割',
         '第1ステージ(午前一手)立番号',
         '第1ステージ(午前一手)射位',
         '第2ステージ(午後一手)立番号',
@@ -566,6 +577,11 @@ export default function AdminConsolePage() {
         const s1 = p.standAssignments[1];
         const s2 = p.standAssignments[2];
         const s3 = p.standAssignments[3];
+        const shiftRoles = resolveStaffShiftRoles(
+          p.staffShiftRoles,
+          p.staffRole,
+          p.staffDutyShift,
+        );
 
         return [
           escapeCsvField(p.bibNumber),
@@ -576,6 +592,9 @@ export default function AdminConsolePage() {
           escapeCsvField(p.rankTitle),
           escapeCsvField(p.staffRole),
           escapeCsvField(p.staffDutyShift),
+          escapeCsvField(shiftRoles.morning),
+          escapeCsvField(shiftRoles.afternoonFirst),
+          escapeCsvField(shiftRoles.afternoonSecond),
           escapeCsvField(s1?.standGroup ?? ''),
           escapeCsvField(s1?.standOrder ?? ''),
           escapeCsvField(s2?.standGroup ?? ''),

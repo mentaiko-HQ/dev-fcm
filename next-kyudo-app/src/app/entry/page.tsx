@@ -3,8 +3,9 @@
  * /entry パスに対応するページコンポーネント。
  * エントリー時点では組番号・立順（射位）を未設定（null）として保存し、
  * 大会運営本部（/admin/check）にて後から手動で立ち割り当てる運用フローに対応。
- * 役員シフト（staffDutyShift）もエントリー時点では '無し' とし、
- * 大会運営本部（/admin/participants）にて「午前／午後前半／午後後半／終日」へ割り当てる。
+ * 役員役割（staffRole）・役員シフト（staffDutyShift）・シフト別役員役割（staffShiftRoles）も
+ * 協力希望の有無にかかわらずエントリー時点ではすべて '無し' で統一初期化し、
+ * 大会運営本部（/admin/participants）にて協力希望フィルタ（isStaffVolunteer）から正式割当を行う。
  * Firestoreへの一括バッチ登録後、Next.js API Route（/api/email/send-confirmation）経由でResend確認メールを送信する。
  *
  * レイアウト構成:
@@ -43,6 +44,7 @@ import {
   StandRoundIndex,
   Participant,
   StandAssignment,
+  DEFAULT_STAFF_SHIFT_ROLES,
 } from '@/types';
 import { Button } from '@/components/ui/button';
 import {
@@ -293,8 +295,9 @@ export default function EntryFormPage() {
               formData.representativeOrganization.trim() || '無所属',
             shosa: player.shosa,
             rankTitle: sanitizeRankTitle(player.rankTitle),
-            staffRole: player.isStaffVolunteer ? '運営' : '無し',
+            staffRole: '無し',
             staffDutyShift: '無し',
+            staffShiftRoles: { ...DEFAULT_STAFF_SHIFT_ROLES },
             checkInStatus: 'UNCHECKED',
             checkInAt: null,
             isStaffVolunteer: player.isStaffVolunteer,

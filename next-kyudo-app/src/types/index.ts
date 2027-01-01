@@ -6,22 +6,22 @@
  * - 1組 = 2立 = 選手10名（第1立・第2立 → 第1組、第3立・第4立 → 第2組...）
  * - 人数制限: 完全無制限（登録選手数に応じて立数・組数を動的算出）
  *
- * 役員シフト区分仕様（パターンA：ステージ区切り）:
- * - 午前: 第1ステージ（午前・一手2射）
- * - 午後前半: 第2ステージ（午後・一手2射）
- * - 午後後半: 第3ステージ（午後・四矢4射）＋ 順位決定戦（射詰・遠近競射）
- * - 終日: 全ステージ・順位決定戦を通し担当
- * - 午後のみ: 旧2区分データの移行用（要再割当として一時維持）
+ * 役員シフト区分仕様（パターンA：ステージ区切り ＋ 構成案A：シフト別役割割当）:
+ * - morning（午前）: 第1ステージ（午前・一手2射）
+ * - afternoonFirst（午後前半）: 第2ステージ（午後・一手2射）
+ * - afternoonSecond（午後後半）: 第3ステージ（午後・四矢4射）＋ 順位決定戦（射詰・遠近競射）
+ * - 既存フィールド（staffRole / staffDutyShift）は後方互換として保存時に自動同期する。
  *
  * フールプルーフ設計:
  * - 射位インデックス（1〜5）、立インデックス（1〜3）をUnion型で制約。
  * - 競技形態、射数形式、競射形式をリテラルユニオン型で厳格に定義。
- * - 立番号・組番号・ステータス・役員役割・役員シフトに対するサニタイズ関数により不正値を安全値へ強制補正。
+ * - 立番号・組番号・ステータス・役員役割・シフト別役割に対するサニタイズ関数により不正値を安全値へ強制補正。
  * - 旧仕様の型参照との互換性を担保する型エイリアスを提供。
  *
  * フェイルセーフ設計:
  * - STAND_CONFIGS, TOTAL_TOURNAMENT_SHOTS 等の競技ルールを不変定数としてエクスポート。
  * - standGroup, standOrder が null の場合でも画面クラッシュを回避する null 許容構造。
+ * - staffShiftRoles が未保存の旧データでも resolveStaffShiftRoles() により既存設定を安全復元。
  */
 
 // ==========================================
@@ -60,6 +60,32 @@ export type StaffRoleType =
   | '運営'
   | '無し';
 
+// '無し' を除く実働役員役割区分
+export type ActiveStaffRoleType = Exclude<StaffRoleType, '無し'>;
+
+// 役員役割の表示・優先順一覧（見取を先頭に固定）
+export const STAFF_ROLE_ORDER: readonly StaffRoleType[] = [
+  '見取',
+  '進行',
+  '的前',
+  '招集',
+  '記録',
+  'カメラマン',
+  '運営',
+  '無し',
+] as const;
+
+// 充足マトリクス集計対象の実働7役割
+export const ACTIVE_STAFF_ROLES: readonly ActiveStaffRoleType[] = [
+  '見取',
+  '進行',
+  '的前',
+  '招集',
+  '記録',
+  'カメラマン',
+  '運営',
+] as const;
+
 // 当日役員シフト区分（'午後のみ' は旧データ再割当完了まで一時維持）
 export type StaffDutyShiftType =
   | '午前'
@@ -68,6 +94,72 @@ export type StaffDutyShiftType =
   | '終日'
   | '無し'
   | '午後のみ';
+
+// 構成案A：シフト枠キー定義
+export type StaffShiftSlotKey =
+  | 'morning'
+  | 'afternoonFirst'
+  | 'afternoonSecond';
+
+// 構成案A：選手1名あたりのシフト別役割マップ
+export interface StaffShiftRoles {
+  morning: StaffRoleType; // 午前（第1ステージ）
+  afternoonFirst: StaffRoleType; // 午後前半（第2ステージ）
+  afternoonSecond: StaffRoleType; // 午後後半（第3ステージ＋順位決定戦）
+}
+
+// シフト枠のメタ定義
+export interface StaffShiftSlotMeta {
+  key: StaffShiftSlotKey;
+  label: '午前' | '午後前半' | '午後後半';
+  shortLabel: string;
+  description: string;
+}
+
+export const STAFF_SHIFT_SLOTS: readonly StaffShiftSlotMeta[] = [
+  {
+    key: 'morning',
+    label: '午前',
+    shortLabel: '午前（第1S）',
+    description: '第1ステージ（午前・一手2射）',
+  },
+  {
+    key: 'afternoonFirst',
+    label: '午後前半',
+    shortLabel: '午後前半（第2S）',
+    description: '第2ステージ（午後・一手2射）',
+  },
+  {
+    key: 'afternoonSecond',
+    label: '午後後半',
+    shortLabel: '午後後半（第3S＋競射）',
+    description: '第3ステージ（午後・四矢4射）＋順位決定戦',
+  },
+] as const;
+
+// シフト別役割の初期値（全枠無し）
+export const DEFAULT_STAFF_SHIFT_ROLES: StaffShiftRoles = {
+  morning: '無し',
+  afternoonFirst: '無し',
+  afternoonSecond: '無し',
+};
+
+// 役割×シフト別の目標人数マップ型
+export type StaffShiftTargetMap = Record<
+  ActiveStaffRoleType,
+  Record<StaffShiftSlotKey, number>
+>;
+
+// 充足マトリクス用の標準目標人数（抜け番カバー込みの推奨値）
+export const DEFAULT_STAFF_SHIFT_TARGETS: StaffShiftTargetMap = {
+  見取: { morning: 3, afternoonFirst: 3, afternoonSecond: 3 },
+  進行: { morning: 2, afternoonFirst: 2, afternoonSecond: 2 },
+  的前: { morning: 3, afternoonFirst: 3, afternoonSecond: 4 },
+  招集: { morning: 3, afternoonFirst: 3, afternoonSecond: 3 },
+  記録: { morning: 3, afternoonFirst: 3, afternoonSecond: 3 },
+  カメラマン: { morning: 1, afternoonFirst: 1, afternoonSecond: 2 },
+  運営: { morning: 3, afternoonFirst: 2, afternoonSecond: 3 },
+};
 
 // 新規割当用の有効シフト一覧（旧 '午後のみ' を除外）
 export const ACTIVE_STAFF_DUTY_SHIFTS: readonly Exclude<
@@ -272,8 +364,9 @@ export interface Participant {
   organization: string; // 所属支部・団体
   shosa: ShosaType; // 所作
   rankTitle: RankTitleType; // 称号・段位
-  staffRole: StaffRoleType; // 役員役割
-  staffDutyShift: StaffDutyShiftType; // 役員シフト
+  staffRole: StaffRoleType; // 役員役割（代表値・後方互換用）
+  staffDutyShift: StaffDutyShiftType; // 役員シフト（代表値・後方互換用）
+  staffShiftRoles?: StaffShiftRoles; // 構成案A：シフト別役割割当マップ
   checkInStatus: CheckInStatus; // 当日受付状態
   checkInAt: number | null; // 受付日時（UNIXミリ秒）
   checkInMethod?: 'QR_SCAN' | 'MANUAL' | null; // 受付手段
@@ -600,6 +693,130 @@ export function sanitizeStaffDutyShift(val: unknown): StaffDutyShiftType {
   }
 
   return '無し';
+}
+
+/**
+ * 構成案A：staffShiftRoles オブジェクトのサニタイズ
+ */
+export function sanitizeStaffShiftRoles(val: unknown): StaffShiftRoles {
+  if (!val || typeof val !== 'object') {
+    return { ...DEFAULT_STAFF_SHIFT_ROLES };
+  }
+  const raw = val as Record<string, unknown>;
+  return {
+    morning: sanitizeStaffRole(raw.morning),
+    afternoonFirst: sanitizeStaffRole(raw.afternoonFirst),
+    afternoonSecond: sanitizeStaffRole(raw.afternoonSecond),
+  };
+}
+
+/**
+ * 構成案A：読み込み時の後方互換解決
+ * - Firestore に staffShiftRoles が存在する場合はそれを正規化して採用
+ * - 未保存の旧レコードの場合は staffRole / staffDutyShift から初期展開
+ * - 旧 '午後のみ' は自動展開せず全枠 '無し' とし、要再割当警告で手動振り分けを促す
+ */
+export function resolveStaffShiftRoles(
+  rawShiftRoles: unknown,
+  legacyRole: unknown,
+  legacyShift: unknown,
+): StaffShiftRoles {
+  if (rawShiftRoles && typeof rawShiftRoles === 'object') {
+    const obj = rawShiftRoles as Record<string, unknown>;
+    if (
+      'morning' in obj ||
+      'afternoonFirst' in obj ||
+      'afternoonSecond' in obj
+    ) {
+      return sanitizeStaffShiftRoles(obj);
+    }
+  }
+
+  const role = sanitizeStaffRole(legacyRole);
+  const shift = sanitizeStaffDutyShift(legacyShift);
+
+  if (role === '無し') {
+    return { ...DEFAULT_STAFF_SHIFT_ROLES };
+  }
+
+  switch (shift) {
+    case '午前':
+      return { morning: role, afternoonFirst: '無し', afternoonSecond: '無し' };
+    case '午後前半':
+      return { morning: '無し', afternoonFirst: role, afternoonSecond: '無し' };
+    case '午後後半':
+      return { morning: '無し', afternoonFirst: '無し', afternoonSecond: role };
+    case '終日':
+      return { morning: role, afternoonFirst: role, afternoonSecond: role };
+    case '午後のみ':
+    case '無し':
+    default:
+      return { ...DEFAULT_STAFF_SHIFT_ROLES };
+  }
+}
+
+/**
+ * 構成案A：保存時の後方互換リバース同期
+ * staffShiftRoles から既存フィールド（staffRole / staffDutyShift）の代表値を算出する
+ */
+export function deriveLegacyStaffFields(shiftRoles: StaffShiftRoles): {
+  staffRole: StaffRoleType;
+  staffDutyShift: StaffDutyShiftType;
+} {
+  const safe = sanitizeStaffShiftRoles(shiftRoles);
+  const assignedEntries: Array<{
+    slot: StaffShiftSlotKey;
+    role: StaffRoleType;
+  }> = [];
+
+  if (safe.morning !== '無し') {
+    assignedEntries.push({ slot: 'morning', role: safe.morning });
+  }
+  if (safe.afternoonFirst !== '無し') {
+    assignedEntries.push({ slot: 'afternoonFirst', role: safe.afternoonFirst });
+  }
+  if (safe.afternoonSecond !== '無し') {
+    assignedEntries.push({
+      slot: 'afternoonSecond',
+      role: safe.afternoonSecond,
+    });
+  }
+
+  if (assignedEntries.length === 0) {
+    return { staffRole: '無し', staffDutyShift: '無し' };
+  }
+
+  if (assignedEntries.length === 1) {
+    const single = assignedEntries[0];
+    const shiftLabel: StaffDutyShiftType =
+      single.slot === 'morning'
+        ? '午前'
+        : single.slot === 'afternoonFirst'
+          ? '午後前半'
+          : '午後後半';
+    return { staffRole: single.role, staffDutyShift: shiftLabel };
+  }
+
+  return {
+    staffRole: assignedEntries[0].role,
+    staffDutyShift: '終日',
+  };
+}
+
+/**
+ * 構成案A：staffShiftRoles の一致比較（Dirty判定用）
+ */
+export function isStaffShiftRolesEqual(
+  a: StaffShiftRoles | undefined,
+  b: StaffShiftRoles | undefined,
+): boolean {
+  const safeA = sanitizeStaffShiftRoles(a);
+  const safeB = sanitizeStaffShiftRoles(b);
+  return (
+    safeA.morning === safeB.morning &&
+    safeA.afternoonFirst === safeB.afternoonFirst &&
+    safeA.afternoonSecond === safeB.afternoonSecond
+  );
 }
 
 export function isCheckInStatus(val: unknown): val is CheckInStatus {
