@@ -1,29 +1,35 @@
 /**
- * 【認証・セッション管理モジュール（匿名セッション明示遮断対応版）】
+ * 【認証・セッション管理モジュール（匿名セッション明示遮断 ＋ スタッフアカウント発行対応版）】
  * 役割:
  * - Firebase Authenticationを用いたログイン/ログアウト処理。
  * - ログイン状態およびFirestore(usersコレクション)の権限(role)に基づく管理者セッションの監視。
+ * - セカンダリFirebase Appを用いた、管理者セッション非破壊での新規スタッフアカウント作成。
+ * - スタッフ向けパスワード再設定メール送信。
  *
  * フールプルーフ設計（未認証・権限不足・匿名セッションの入口遮断）:
  * - 一般選手用の匿名セッション（user.isAnonymous === true）を検知した場合、
  *   Firestore照会を行わず即座に非管理者（isAdmin: false）として遮断する。
  * - 【強制突破】特定の開発者UIDをスーパー管理者に指定。Firestoreのルールエラーや設定ミスが起きていても確実にログインさせる。
- * - ログイン失敗時の生のエラーコードを詳細な日本語メッセージに変換し、原因特定を容易にする。
+ * - ログイン・アカウント作成失敗時の生のエラーコードを詳細な日本語メッセージに変換し、原因特定を容易にする。
  *
  * フェイルセーフ設計（障害時の安全縮退）:
  * - ネットワーク切断等でFirestoreの読み取りに失敗した場合でも、スーパー管理者であればシステムを停止させずに通す。
- * - 【修正】コンポーネント連携エラー解消のため、ログアウト関数名を logoutAdmin に統一。
+ * - セカンダリFirebase Appは try-finally で必ず signOut および deleteApp を実行し、メモリ・セッション残留を防止。
  */
 
+import { initializeApp, deleteApp, FirebaseApp } from 'firebase/app';
 import {
+  getAuth,
   signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
   signOut,
   onAuthStateChanged,
 } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
-import { auth, db } from '@/lib/firebase';
+import { auth, db, firebaseConfig } from '@/lib/firebase';
 
-const SUPER_ADMIN_UID = 'p7lHcXpW3GRWhyikN4yPTReyto82';
+export const SUPER_ADMIN_UID = 'p7lHcXpW3GRWhyikN4yPTReyto82';
 
 export interface SessionStatus {
   isAuthenticated: boolean;
@@ -145,6 +151,94 @@ export async function loginWithEmailPassword(email: string, pass: string) {
     } else {
       throw new Error(`認証に失敗しました (${errCode || '不明なエラー'})`);
     }
+  }
+}
+
+/**
+ * 現在の管理者ログインセッションを切らさずに、新しいスタッフ用Firebase Authアカウントを作成する
+ */
+export async function createStaffAuthUser(
+  email: string,
+  password: string,
+): Promise<{ uid: string; email: string }> {
+  const trimmedEmail = email.trim();
+  const secondaryAppName = `staff-creator-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let secondaryApp: FirebaseApp | null = null;
+
+  try {
+    secondaryApp = initializeApp(firebaseConfig, secondaryAppName);
+    const secondaryAuth = getAuth(secondaryApp);
+    const credential = await createUserWithEmailAndPassword(
+      secondaryAuth,
+      trimmedEmail,
+      password,
+    );
+    const createdUid = credential.user.uid;
+    const createdEmail = credential.user.email ?? trimmedEmail;
+
+    await signOut(secondaryAuth).catch(() => {});
+
+    return { uid: createdUid, email: createdEmail };
+  } catch (error: unknown) {
+    console.error('【新規スタッフアカウント作成エラー】:', error);
+    const errCode =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code: unknown }).code)
+        : '';
+
+    if (errCode === 'auth/email-already-in-use') {
+      throw new Error(
+        'このメールアドレスは既に登録されています。既存アカウントへ権限を付与する場合は「既存UIDから権限付与」を使用してください。',
+      );
+    }
+    if (errCode === 'auth/weak-password') {
+      throw new Error(
+        'パスワードが短すぎます。6文字以上の英数字・記号を設定してください。',
+      );
+    }
+    if (errCode === 'auth/invalid-email') {
+      throw new Error('メールアドレスの形式が正しくありません。');
+    }
+    if (errCode === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Firebase Console で「メール／パスワード」認証が有効になっていません。',
+      );
+    }
+    throw new Error(
+      `スタッフアカウント作成に失敗しました (${errCode || '不明なエラー'})`,
+    );
+  } finally {
+    if (secondaryApp) {
+      await deleteApp(secondaryApp).catch(() => {});
+    }
+  }
+}
+
+/**
+ * 登録済みスタッフへパスワード再設定メールを送信する
+ */
+export async function sendStaffPasswordReset(email: string): Promise<void> {
+  const trimmedEmail = email.trim();
+  if (!trimmedEmail) {
+    throw new Error('メールアドレスが指定されていません。');
+  }
+  try {
+    await sendPasswordResetEmail(auth, trimmedEmail);
+  } catch (error: unknown) {
+    console.error('【パスワード再設定メール送信エラー】:', error);
+    const errCode =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code: unknown }).code)
+        : '';
+    if (errCode === 'auth/user-not-found') {
+      throw new Error('指定されたメールアドレスのアカウントが見つかりません。');
+    }
+    if (errCode === 'auth/invalid-email') {
+      throw new Error('メールアドレスの形式が正しくありません。');
+    }
+    throw new Error(
+      `パスワード再設定メールの送信に失敗しました (${errCode || '不明なエラー'})`,
+    );
   }
 }
 

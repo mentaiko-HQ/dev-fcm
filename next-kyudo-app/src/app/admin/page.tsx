@@ -1,5 +1,5 @@
 /**
- * 【管理者向け本部運営統合ダッシュボード（/admin/input 独立 ＆ /signage 連携整理版）】
+ * 【管理者向け本部運営統合ダッシュボード（方針2 ステップ1統合版）】
  * /admin パスに対応するページコンポーネント。
  *
  * 競技回次（ラウンド）呼称設計:
@@ -10,20 +10,18 @@
  *
  * 役割:
  * - PC・タブレット端末に特化し、横幅制約（max-w）を解除して画面幅いっぱい（w-full）に情報を一覧表示。
+ * - useTournamentSettings() により Firestore（matches/{matchId}）の大会基本設定をリアルタイム反映。
  * - ヘッダーから /signage・/admin/input・/admin/check・/admin/participants・/admin/staff-sheet（別タブ）へ直接遷移。
- * 1. エントリー受付期間・状態管理 (EntryPeriodConfigPanel)
- * 2. 名簿取り込み / 立ちグループ編成 (CSVImportScheduleWizard)
- * 3. 表彰・成績サマリー (AwardSummaryCard)
- * 4. 本部進行管理 / 呼出通知トリガー (MatchControlPanel) ＆ 会場サイネージ専用コントロール
- *    - /signage 別タブ起動ボタン ＆ 投影用URLコピーボタン
- *    - 緊急アナウンス（テロップ）配信・定型プリセット・ワンクリック解除（matches.signageAnnouncement 更新）
- *    - 大型モニターサイネージ遠隔操作パネル (SignageControlPanel)
- *    ※ステージ切替・順送り招集・3連モニターは重複防止のため MatchControlPanel に一本化。
- * 5. 競技記録員用 スコア入力コンソール (/admin/input 独立ページへの専用遷移セクション)
- * 6. 競射判定 / 順位確定 (TieBreakerRankPanel)
- * 7. 参加者一覧 / 進行状況管理テーブル (ParticipantDataTable)
- *    - 参加選手全データCSVエクスポート機能（構成案A：午前役割・午後前半役割・午後後半役割の3列含む／UTF-8 BOM付き）
- * 8. データベース初期化・データリセット管理 (DataResetPanel)
+ * 1. 大会基本設定（TournamentSettingsPanel：大会名・開催日・会場・参加費・PayPay ID・連絡先メール）
+ * 2. エントリー受付期間・状態管理（EntryPeriodConfigPanel）
+ * 3. 名簿取り込み / 立ちグループ編成（CSVImportScheduleWizard）
+ * 4. 表彰・成績サマリー（AwardSummaryCard）
+ * 5. 本部進行管理 / 呼出通知トリガー（MatchControlPanel）＆ 会場サイネージ専用コントロール（SignageControlPanel）
+ * 6. 競技記録員用 スコア入力コンソール（/admin/input 独立ページへの専用遷移セクション）
+ * 7. 競射判定 / 順位確定（TieBreakerRankPanel）
+ * 8. 参加者一覧 / 進行状況管理テーブル（ParticipantDataTable ＋ 選手CSV出力）
+ * 9. 運営スタッフアカウント・管理者権限管理（StaffAccountManagementPanel）
+ * 10. データベース初期化・データリセット管理（DataResetPanel）
  *
  * フールプルーフ設計（事故前・対人間）:
  * - テロップ配信中は常時バッジ点灯で消し忘れを防止し、ワンクリックで即時クリア可能。
@@ -35,7 +33,7 @@
  * フェイルセーフ設計（事故後・対故障）:
  * - Firestore へのテロップ書き込みには setDoc(..., { merge: true }) を採用し、ドキュメント未作成時でも安全に反映。
  * - CSV生成・クリップボードコピー・Firestore更新時の例外をすべて try-catch で捕捉しUI膠着を防止。
- * - Firestore未接続時やデータ不在時は DEFAULT_TOURNAMENT_CONFIG へ安全にフォールバック。
+ * - Firestore未接続時やデータ不在時は DEFAULT_TOURNAMENT_SETTINGS へ安全にフォールバック。
  */
 
 'use client';
@@ -52,9 +50,10 @@ import {
   serverTimestamp,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured, isFirestoreAvailable } from '@/lib/firebase';
+import { DEFAULT_MATCH_ID } from '@/lib/tournamentConfig';
+import { useTournamentSettings } from '@/lib/useTournamentSettings';
 import {
   Participant,
-  TournamentConfig,
   ShosaType,
   StandOrderIndex,
   ProgressStatus,
@@ -67,6 +66,8 @@ import {
   sanitizeStaffDutyShift,
   resolveStaffShiftRoles,
 } from '@/types';
+import { TournamentSettingsPanel } from '@/components/admin/TournamentSettingsPanel';
+import { StaffAccountManagementPanel } from '@/components/admin/StaffAccountManagementPanel';
 import { ParticipantDataTable } from '@/components/admin/ParticipantDataTable';
 import { MatchControlPanel } from '@/components/admin/MatchControlPanel';
 import { SignageControlPanel } from '@/components/admin/SignageControlPanel';
@@ -95,19 +96,12 @@ import {
   Radio,
   Loader2,
   Printer,
+  Settings,
+  Users,
 } from 'lucide-react';
 import { AdminAuthStatusBadge } from '@/components/admin/AdminAuthStatusBadge';
 
-const DEFAULT_TOURNAMENT_CONFIG: TournamentConfig = {
-  matchId: 'match_2026_mentaiko',
-  title: '第5回めんたいこ杯争奪弓道大会',
-  date: '2027-01-24',
-  venue: '福岡市総合体育館内 弓道場',
-  totalStandGroups: 4,
-};
-
 const MAX_ANNOUNCEMENT_LENGTH = 100;
-const DEFAULT_SIGNAGE_URL = 'https://5th.mentaikotrophy-hq.com/signage';
 
 const ANNOUNCEMENT_PRESETS: Array<{ label: string; text: string }> = [
   {
@@ -178,9 +172,9 @@ function escapeCsvField(val: unknown): string {
 
 export default function AdminConsolePage() {
   const router = useRouter();
-  const [tournamentConfig, setTournamentConfig] = useState<TournamentConfig>(
-    DEFAULT_TOURNAMENT_CONFIG,
-  );
+  const { settings: tournamentSettings } =
+    useTournamentSettings(DEFAULT_MATCH_ID);
+
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -195,24 +189,16 @@ export default function AdminConsolePage() {
   } | null>(null);
   const [isUrlCopied, setIsUrlCopied] = useState<boolean>(false);
 
+  // matches ドキュメントのサイネージ緊急テロップ購読
   useEffect(() => {
     if (!isFirebaseConfigured || !isFirestoreAvailable(db)) return;
 
-    const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+    const matchDocRef = doc(db, 'matches', tournamentSettings.matchId);
     const unsubscribe = onSnapshot(
       matchDocRef,
       (snap) => {
         if (snap.exists()) {
           const data = snap.data() as Record<string, unknown>;
-          setTournamentConfig((prev: TournamentConfig) => ({
-            ...prev,
-            title: typeof data.title === 'string' ? data.title : prev.title,
-            totalStandGroups:
-              typeof data.totalStandGroups === 'number'
-                ? data.totalStandGroups
-                : prev.totalStandGroups,
-          }));
-
           const resolvedAnnouncement =
             typeof data.signageAnnouncement === 'string'
               ? data.signageAnnouncement.trim()
@@ -228,8 +214,9 @@ export default function AdminConsolePage() {
     );
 
     return () => unsubscribe();
-  }, [tournamentConfig.matchId]);
+  }, [tournamentSettings.matchId]);
 
+  // entries コレクションのリアルタイム購読
   useEffect(() => {
     if (!isFirebaseConfigured || !isFirestoreAvailable(db)) return;
 
@@ -372,7 +359,7 @@ export default function AdminConsolePage() {
     );
 
     return () => unsubscribe();
-  }, [tournamentConfig.matchId]);
+  }, [tournamentSettings.matchId]);
 
   /**
    * サイネージを別タブで開く
@@ -393,10 +380,12 @@ export default function AdminConsolePage() {
    */
   const handleCopySignageUrl = useCallback(async () => {
     setSignageNotice(null);
+    const configuredUrl = tournamentSettings.signageUrl.trim();
     const url =
-      typeof window !== 'undefined' && window.location?.origin
+      configuredUrl ||
+      (typeof window !== 'undefined' && window.location?.origin
         ? `${window.location.origin}/signage`
-        : DEFAULT_SIGNAGE_URL;
+        : '/signage');
 
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -422,7 +411,7 @@ export default function AdminConsolePage() {
         message: `URLの自動コピーに失敗しました。手動で ${url} を共有してください。`,
       });
     }
-  }, []);
+  }, [tournamentSettings.signageUrl]);
 
   /**
    * 緊急アナウンス（テロップ）配信
@@ -456,7 +445,7 @@ export default function AdminConsolePage() {
     setSignageNotice(null);
 
     try {
-      const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+      const matchDocRef = doc(db, 'matches', tournamentSettings.matchId);
       await setDoc(
         matchDocRef,
         {
@@ -482,7 +471,7 @@ export default function AdminConsolePage() {
     } finally {
       setIsUpdatingAnnouncement(false);
     }
-  }, [isUpdatingAnnouncement, announcementInput, tournamentConfig.matchId]);
+  }, [isUpdatingAnnouncement, announcementInput, tournamentSettings.matchId]);
 
   /**
    * 緊急アナウンス（テロップ）クリア
@@ -501,7 +490,7 @@ export default function AdminConsolePage() {
     setSignageNotice(null);
 
     try {
-      const matchDocRef = doc(db, 'matches', tournamentConfig.matchId);
+      const matchDocRef = doc(db, 'matches', tournamentSettings.matchId);
       await setDoc(
         matchDocRef,
         {
@@ -528,7 +517,7 @@ export default function AdminConsolePage() {
     } finally {
       setIsUpdatingAnnouncement(false);
     }
-  }, [isUpdatingAnnouncement, tournamentConfig.matchId]);
+  }, [isUpdatingAnnouncement, tournamentSettings.matchId]);
 
   /**
    * 【CSVエクスポートハンドラー】
@@ -656,7 +645,7 @@ export default function AdminConsolePage() {
       const now = new Date();
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
       const timeStr = now.toTimeString().slice(0, 8).replace(/:/g, '');
-      const filename = `participants_${tournamentConfig.matchId}_${dateStr}_${timeStr}.csv`;
+      const filename = `participants_${tournamentSettings.matchId}_${dateStr}_${timeStr}.csv`;
 
       const downloadLink = document.createElement('a');
       downloadLink.href = url;
@@ -674,7 +663,7 @@ export default function AdminConsolePage() {
           : 'CSV出力処理中に予期せぬエラーが発生しました。',
       );
     }
-  }, [participants, tournamentConfig.matchId]);
+  }, [participants, tournamentSettings.matchId]);
 
   const checkedInCount = participants.filter(
     (p) => p.checkInStatus === 'CHECKED_IN',
@@ -695,11 +684,12 @@ export default function AdminConsolePage() {
             <AdminAuthStatusBadge />
           </div>
           <h1 className="text-xl md:text-2xl font-black text-slate-900 pt-1">
-            {tournamentConfig.title}
+            {tournamentSettings.title}
           </h1>
           <p className="text-xs text-slate-500 font-medium">
-            第1ステージ(午前・一手2射) / 第2ステージ(午後・一手2射) /
-            第3ステージ(午後・四矢4射) 計8射・優勝決定射詰 / 2位以降遠近競射
+            開催日: {tournamentSettings.date} ／ 会場:{' '}
+            {tournamentSettings.venue} ／ 第1ステージ(午前・一手2射) ・
+            第2ステージ(午後・一手2射) ・ 第3ステージ(午後・四矢4射) 計8射
           </p>
         </div>
 
@@ -777,33 +767,42 @@ export default function AdminConsolePage() {
         </div>
       )}
 
+      {/* 1. 大会基本設定（方針2：大会名・開催日・会場・参加費・PayPay・メール連絡先） */}
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
-        <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-          1. エントリー受付期間・状態管理
+        <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+          <Settings className="w-3.5 h-3.5 text-slate-700" />
+          1. 大会基本設定（大会名・開催日・参加費・PayPay・連絡先）
         </h2>
-        <EntryPeriodConfigPanel matchId={tournamentConfig.matchId} />
+        <TournamentSettingsPanel matchId={tournamentSettings.matchId} />
       </section>
 
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
         <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-          2. 名簿取り込み / 立ちグループ編成 (CSV/Wizard)
+          2. エントリー受付期間・状態管理
+        </h2>
+        <EntryPeriodConfigPanel matchId={tournamentSettings.matchId} />
+      </section>
+
+      <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
+        <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+          3. 名簿取り込み / 立ちグループ編成 (CSV/Wizard)
         </h2>
         <CSVImportScheduleWizard />
       </section>
 
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
         <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-          3. 表彰・成績サマリー
+          4. 表彰・成績サマリー
         </h2>
         <AwardSummaryCard participants={participants} />
       </section>
 
-      {/* 4. 本部進行管理 / 呼出通知トリガー ＆ 会場サイネージ専用コントロール */}
+      {/* 5. 本部進行管理 / 呼出通知トリガー ＆ 会場サイネージ専用コントロール */}
       <section className="w-full flex flex-col gap-4 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
             <Radio className="w-4 h-4 text-indigo-600" />
-            4. 本部進行管理 / 呼出通知トリガー (FCM ＆ 会場サイネージ連動)
+            5. 本部進行管理 / 呼出通知トリガー (FCM ＆ 会場サイネージ連動)
           </h2>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -980,20 +979,20 @@ export default function AdminConsolePage() {
         </div>
 
         {/* 既存の本部進行管理 / ステージ切替 / 順送り招集パネル（単一ソース） */}
-        <MatchControlPanel matchId={tournamentConfig.matchId} />
+        <MatchControlPanel matchId={tournamentSettings.matchId} />
 
         {/* 大型モニターサイネージ遠隔操作パネル（表示モード・切替秒数） */}
-        <SignageControlPanel matchId={tournamentConfig.matchId} />
+        <SignageControlPanel matchId={tournamentSettings.matchId} />
       </section>
 
-      {/* 5. 競技記録員用 スコア入力コンソール（/admin/input 独立ページへの専用誘導セクション） */}
+      {/* 6. 競技記録員用 スコア入力コンソール（/admin/input 独立ページへの専用誘導セクション） */}
       <section className="w-full flex flex-col gap-3 bg-white p-6 border-2 border-amber-400/90 rounded-2xl shadow-sm">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <Target className="w-4 h-4 text-amber-500" />
               <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                5. 競技記録員用 スコア入力コンソール (ステージ別成績入力)
+                6. 競技記録員用 スコア入力コンソール (ステージ別成績入力)
               </h2>
               <span className="text-[10px] font-black bg-slate-900 text-amber-400 px-2.5 py-0.5 rounded-full">
                 専用URL: /admin/input
@@ -1029,7 +1028,7 @@ export default function AdminConsolePage() {
               variant="outline"
               onClick={() => window.open('/admin/input', '_blank')}
               className="w-full sm:w-auto h-11 px-4 bg-white hover:bg-slate-50 border-slate-300 text-slate-800 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5"
-              title="別タブ（競技記録員用 スコア入力コンソール | ５め杯）で開きます"
+              title="別タブ（競技記録員用 スコア入力コンソール）で開きます"
             >
               <ExternalLink className="w-3.5 h-3.5 text-slate-600" />
               <span>別タブで開く</span>
@@ -1040,15 +1039,15 @@ export default function AdminConsolePage() {
 
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
         <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-          6. 競射判定 / 順位確定 (射詰・遠近)
+          7. 競射判定 / 順位確定 (射詰・遠近)
         </h2>
-        <TieBreakerRankPanel matchId={tournamentConfig.matchId} />
+        <TieBreakerRankPanel matchId={tournamentSettings.matchId} />
       </section>
 
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2">
           <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-            7. 参加者一覧 / 進行状況管理テーブル
+            8. 参加者一覧 / 進行状況管理テーブル
           </h2>
           <div className="flex items-center gap-2">
             {/* 参加選手全データCSV出力ボタン */}
@@ -1084,10 +1083,19 @@ export default function AdminConsolePage() {
         <ParticipantDataTable participants={participants} />
       </section>
 
+      {/* 9. 運営スタッフアカウント・管理者権限管理（方針2：非エンジニア向け権限引継ぎ） */}
+      <section className="w-full flex flex-col gap-2 bg-white p-6 border border-slate-200/80 rounded-2xl shadow-sm">
+        <h2 className="text-xs font-bold text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+          <Users className="w-3.5 h-3.5 text-slate-700" />
+          9. 運営スタッフアカウント・管理者権限管理
+        </h2>
+        <StaffAccountManagementPanel />
+      </section>
+
       <section className="w-full flex flex-col gap-2 bg-white p-6 border border-red-200 rounded-2xl shadow-sm">
         <h2 className="text-xs font-bold text-red-600 uppercase tracking-wider flex items-center gap-1.5">
           <Database className="w-3.5 h-3.5 text-red-600" />
-          8. データベース初期化・データリセット管理
+          10. データベース初期化・データリセット管理
         </h2>
         <DataResetPanel />
       </section>

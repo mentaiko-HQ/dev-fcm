@@ -6,6 +6,7 @@
  * - 多重初期化の防止（getApps によるシングルトン制御）。
  * - 匿名認証セッションの保証（ensureAnonymousAuth）。
  * - FCM Messaging インスタンス取得関数（getMessagingInstance / getClientMessaging）の互換エクスポート。
+ * - スタッフアカウント追加用セカンダリApp初期化のための firebaseConfig エクスポート。
  *
  * フールプルーフ設計（未然のクラッシュ遮断）:
  * - サーバーサイドレンダリング（SSR / SSG）実行時に window や ServiceWorker が存在しないため、
@@ -24,7 +25,7 @@ import { getAuth, Auth, signInAnonymously } from 'firebase/auth';
 import { getStorage, FirebaseStorage } from 'firebase/storage';
 import { getMessaging, isSupported, Messaging } from 'firebase/messaging';
 
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
   authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
   projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,

@@ -277,12 +277,18 @@ export const STAND_CONFIGS: Record<StandRoundIndex, StandConfig> = {
 // 主要データモデル定義
 // ==========================================
 
-// 大会設定データモデル（ウィザード設定・エントリー制御拡張版）
+// 大会設定データモデル（ウィザード設定・エントリー制御・方針2基本設定拡張版）
 export interface TournamentConfig {
   matchId: string; // 大会識別子
   title: string; // 大会名称
   date: string; // 開催日 (YYYY-MM-DD)
   venue: string; // 競技会場
+  organizerName?: string; // 主催者・フッター表記
+  entryFeePerPerson?: number; // 1名あたり参加費（円）
+  paypayId?: string; // 送金先PayPay ID
+  contactEmail?: string; // 事務局連絡先メールアドレス
+  emailSenderName?: string; // 自動送信メール差出人表示名
+  signageUrl?: string; // サイネージ投影URL（空欄時は現在ドメイン/signage）
   totalStandGroups?: number; // 設定上の総組数（動的算出により省略可）
   totalStands?: number; // 設定上の総立数
   totalArrows?: number; // 総射数
